@@ -1,6 +1,6 @@
 ---
 name: colab-manager
-description: Inspect Colab accounts, run checkpointed experiments and handle ColabManager budget notices in the original chat. Resume authorized work on a funded Colab account or the configured GPUOps lab.
+description: Inspect Colab accounts, queue experiments for specific GPUs, and handle ColabManager launch, timeout and checkpoint notices in the original chat. Resume authorized work on a funded Colab account or the configured GPUOps lab.
 ---
 
 # Colab experiments
@@ -17,6 +17,14 @@ For unattended training, use a framework callback to publish a complete checkpoi
 - Read `colabmgr job ID --json` and `colabmgr logs ID --json`. For a lab handoff, use top-level `status` and `lab.job`. Use the returned server and run ID for GPUOps follow-ups. `logs ID --colab --json` reads the original Colab tail.
 - `colabmgr pause ID --json` requests a cooperative save. Without alternates it can start an existing lab handoff. If the controller stopped, reattach with `colabmgr watch ID --json`. An uncertain allocation or execution calls for inspecting the original job and assignments before taking action.
 - External sessions have no managed run ID. Leave them alone. A missing log or idle indicator alone cannot establish completion.
+
+## Waiting for a GPU
+
+Pass `--gpu G4` for a strict request. Use `--gpu G4,A100` only when both are acceptable. Set the user's wait limit with `--wait 2h`, for example. GPU jobs default to six hours, CPU jobs to one round. Use `--wait 0` for one immediate round. The local queue includes time behind other experiments on that account.
+
+Use `colabmgr queue --json` to see positions, attempts and the next retry time. The detached monitor retries and starts training. Do not submit another copy. To withdraw a waiting or allocating job, use `colabmgr cancel ID --json` and confirm the outcome with `job`. Reattach an interrupted monitor with `watch ID`.
+
+With `--notify`, check the run on launch or timeout. A launch notice may arrive after completion. For `timed_out`, report the last queue reason and consider authorized lab options. For `allocation_unknown`, inspect the original account's instances before acting. Neither outcome is a budget handoff.
 
 ## Runtime protection
 

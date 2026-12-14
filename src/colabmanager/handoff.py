@@ -5,7 +5,7 @@ from contextlib import closing
 
 from pydantic import BaseModel
 
-from .colab import Colab, Usage
+from .colab import Colab
 from .jobs import Experiment, Run, SessionSummary, reservations, reserve_account, runs
 from .local import Problem, problem
 from .remote import STOP
@@ -25,21 +25,6 @@ class Plan(BaseModel):
     lab_host: str | None = None
 
 
-def availability(spec: Experiment, usage: Usage, rate: float) -> str:
-    """Allow time for saving at the previous session's observed hourly rate."""
-    if usage.balance_cu <= spec.minimum_balance(rate):
-        return "low_budget"
-    if usage.assignments:
-        return "busy"
-    if spec.hardware != "CPU":
-        if usage.eligible_gpus is None:
-            return "eligibility_unknown"
-        excluded = usage.ineligible_gpus or []
-        if spec.hardware not in usage.eligible_gpus or spec.hardware in excluded:
-            return "hardware_ineligible"
-    return "ready"
-
-
 def inspect(alias: str, spec: Experiment, rate: float) -> Candidate:
     try:
         api = Colab(alias)
@@ -49,7 +34,7 @@ def inspect(alias: str, spec: Experiment, rate: float) -> Candidate:
         return Candidate(account=alias, reason=problem(exc).code)
     return Candidate(
         account=alias,
-        reason=availability(spec, usage, rate),
+        reason=spec.availability(usage, rate),
         balance_cu=usage.balance_cu,
     )
 

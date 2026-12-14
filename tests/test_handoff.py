@@ -190,7 +190,7 @@ def test_resume_stages_checkpoint_and_executes_real_trainer(
     api, vm = Mock(), Mock()
     api.usage.return_value = balances["beta"]
     api.allocate.return_value = vm
-    vm.endpoint = "second"
+    vm.endpoint, vm.hardware = "second", "CPU"
     work = tmp_path / "new-vm"
     work.mkdir()
 

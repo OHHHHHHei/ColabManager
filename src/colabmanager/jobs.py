@@ -2,6 +2,7 @@
 
 import fcntl
 import shutil
+import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -13,6 +14,7 @@ from .colab import Usage
 from .local import Problem, identifier, root, timestamp, write_json
 
 Filename = Annotated[str, Field(pattern=r"^[a-zA-Z0-9_][a-zA-Z0-9_.-]*$")]
+GPU = Literal["T4", "L4", "A100", "G4", "H100"]
 
 
 class Lab(BaseModel):
@@ -47,7 +49,9 @@ class Experiment(BaseModel):
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
     id: str = Field(pattern=r"^[a-z0-9][a-z0-9._-]{0,63}$")
     script: Filename
-    hardware: Literal["CPU", "T4", "L4", "A100", "G4", "H100"] = "CPU"
+    hardware: Literal["CPU", GPU] = "CPU"
+    fallback_gpus: list[GPU] = []
+    wait_seconds: int | None = Field(default=None, ge=0)
     args: list[str] = []
     inputs: list[Filename] = []
     outputs: list[Filename] = []
@@ -62,8 +66,45 @@ class Experiment(BaseModel):
     poll_seconds: int = Field(default=60, ge=5)
 
     @property
+    def targets(self) -> list[str]:
+        return [self.hardware, *self.fallback_gpus]
+
+    @property
+    def wait_limit(self) -> int:
+        if self.wait_seconds is not None:
+            return self.wait_seconds
+        return 0 if self.hardware == "CPU" else 6 * 3600
+
+    def eligible_targets(self, usage: Usage) -> list[str]:
+        if self.hardware == "CPU":
+            return self.targets
+        return [
+            gpu
+            for gpu in self.targets
+            if gpu in (usage.eligible_gpus or []) and gpu not in (usage.ineligible_gpus or [])
+        ]
+
+    def availability(self, usage: Usage, previous_rate: float | None = None) -> str:
+        """Budget a save window at the previous rate when resuming a checkpoint."""
+        if usage.balance_cu <= self.minimum_balance(previous_rate or 0):
+            return "low_budget" if previous_rate is not None else "reserve_reached"
+        if usage.assignments:
+            return "busy"
+        if not self.eligible_targets(usage):
+            return "eligibility_unknown" if usage.eligible_gpus is None else "hardware_ineligible"
+        return "ready"
+
+    @property
     def uploads(self) -> list[str]:
         return [self.script, *self.inputs]
+
+    @model_validator(mode="after")
+    def gpu_choices(self) -> Self:
+        if self.hardware == "CPU" and self.fallback_gpus:
+            raise ValueError("GPU alternatives require a primary GPU")
+        if len(set(self.targets)) != len(self.targets):
+            raise ValueError("List each GPU only once")
+        return self
 
     @model_validator(mode="after")
     def distinct_files(self) -> Self:
@@ -87,9 +128,18 @@ class Experiment(BaseModel):
         return self.reserve_cu + rate * self.save_minutes / 60
 
     @classmethod
-    def read(cls, manifest: Path) -> Self:
+    def read(cls, manifest: Path, gpu: str | None = None, wait: int | None = None) -> Self:
         try:
             spec = cls.model_validate_json(manifest.read_text())
+            if gpu is not None:
+                first, *others = (item.strip().upper() for item in gpu.split(","))
+                if first == "CPU":
+                    raise Problem("invalid_gpu", "Use --gpu with one or more GPU models.")
+                spec = cls.model_validate(
+                    {**spec.model_dump(), "hardware": first, "fallback_gpus": others}
+                )
+            if wait is not None:
+                spec.wait_seconds = wait
         except ValidationError as exc:
             issue = exc.errors(include_input=False)[0]
             field = ".".join(str(item) for item in issue["loc"]) or "manifest"
@@ -106,6 +156,8 @@ def run_dir(run_id: str) -> Path:
 
 Phase = Literal[
     "queued",
+    "waiting_account",
+    "waiting_gpu",
     "allocating",
     "staging",
     "running",
@@ -120,8 +172,11 @@ Phase = Literal[
     "paused",
     "lost",
     "blocked",
+    "cancelled",
+    "timed_out",
     "allocation_unknown",
 ]
+WAITING = {"queued", "waiting_account", "waiting_gpu"}
 TERMINAL = {
     "succeeded",
     "failed",
@@ -129,11 +184,27 @@ TERMINAL = {
     "paused",
     "lab_submitted",
     "blocked",
+    "cancelled",
+    "timed_out",
     "allocation_unknown",
 }
 
 
 Notification = Literal["pending", "queued", "failed", "unknown"]
+
+
+class Allocation(BaseModel):
+    """One local queue entry per Colab session, including recovery of an in-flight request."""
+
+    entered_at: float = Field(default_factory=lambda: time.time())
+    finished_at: float | None = None
+    attempts: int = 0
+    rounds: int = 0
+    target: str | None = None
+    request_id: str | None = None
+    reason: str | None = None
+    next_attempt_at: float | None = None
+    notification: Notification | None = None
 
 
 class SessionSummary(BaseModel):
@@ -163,6 +234,7 @@ class Run(BaseModel):
     sync_attempts: int = 0
     failure: str | None = None
     phase: Phase = "queued"
+    allocation: Allocation = Field(default_factory=Allocation)
     endpoint: str | None = None
     created_at: str = Field(default_factory=timestamp)
     updated_at: str = Field(default_factory=timestamp)
@@ -174,6 +246,11 @@ class Run(BaseModel):
     save_in_minutes: float | None = None
     error: str | None = None
     lab_run_id: str | None = None
+
+    @property
+    def deadline(self) -> float | None:
+        limit = self.spec.wait_limit
+        return self.allocation.entered_at + limit if limit else None
 
     @property
     def folder(self) -> Path:
@@ -203,8 +280,10 @@ class Run(BaseModel):
         *,
         alternates: list[str] | None = None,
         thread: str | None = None,
+        gpu: str | None = None,
+        wait: int | None = None,
     ) -> Self:
-        spec = Experiment.read(manifest)
+        spec = Experiment.read(manifest, gpu, wait)
         if run_id is not None:
             spec.id = identifier(run_id)
         choices = [identifier(name) for name in (alternates or [])]
@@ -212,8 +291,11 @@ class Run(BaseModel):
             raise Problem("checkpoint_required", "Account handoff requires a checkpoint.")
         if len({alias, *choices}) != 1 + len(choices):
             raise Problem("duplicate_account", "List each account only once.")
-        run = cls(spec=spec, account=identifier(alias), alternates=choices)
-        with reserve_account(run.account):
+        with reserve_account(alias, enqueue=bool(spec.wait_limit)) as owner:
+            run = cls(spec=spec, account=identifier(alias), alternates=choices)
+            if owner:
+                run.phase = "waiting_account"
+                run.allocation.reason = "account_busy"
             try:
                 run.folder.mkdir(parents=True)
             except FileExistsError as exc:
@@ -236,21 +318,32 @@ def runs() -> list[Run]:
     return [Run.load(p.parent.name) for p in sorted((root() / "runs").glob("*/run.json"))]
 
 
+def active_queue(records: list[Run]) -> list[Run]:
+    """Keep the current owner first and order followers by their own session's arrival."""
+    active = [r for r in records if not r.released and r.phase not in TERMINAL]
+    return sorted(
+        active,
+        key=lambda r: (r.account, r.phase == "waiting_account", r.allocation.entered_at, r.spec.id),
+    )
+
+
 def reservations(records: list[Run]) -> dict[str, str]:
-    """The existing run record reserves an alias until its Colab work ends."""
-    return {r.account: r.spec.id for r in records if not r.released and r.phase not in TERMINAL}
+    owners: dict[str, str] = {}
+    for run in active_queue(records):
+        owners.setdefault(run.account, run.spec.id)
+    return owners
 
 
 @contextmanager
-def reserve_account(alias: str) -> Iterator[None]:
+def reserve_account(alias: str, *, enqueue: bool = False) -> Iterator[str | None]:
     """Serialize checking and publishing the queued record across local agents."""
     locks = root() / "locks"
     locks.mkdir(mode=0o700, parents=True, exist_ok=True)
     with (locks / f"{identifier(alias)}.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         owner = reservations(runs()).get(alias)
-        if owner:
+        if owner and not enqueue:
             raise Problem(
                 "account_busy", f"{alias} is reserved by {owner}. Inspect colabmgr job {owner}."
             )
-        yield
+        yield owner

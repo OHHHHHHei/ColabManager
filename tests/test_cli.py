@@ -130,3 +130,42 @@ def test_zero_balance_can_reach_gpuops_without_colab_access(
     client.assert_not_called()
     assert transfer.call_args.args[1]["command"][-2:] == ["--resume", "checkpoint.json"]
     assert submit.call_args.args[-1] == f"{run.spec.id}.lab1"
+
+
+def test_gpu_queue_commands(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture) -> None:
+    profile = cli.accounts.profile("alpha")
+    profile.parent.mkdir()
+    profile.touch()
+    monkeypatch.setattr(cli.engine, "spawn_monitor", Mock())
+    path = str(EXAMPLES / "cpu.json")
+    check = command(monkeypatch, capsys, "validate", path, "--gpu", "g4,a100")
+    assert check["wait_seconds"] == 6 * 3600
+    assert check["experiment"]["fallback_gpus"] == ["A100"]
+    for flag, value in (("--gpu", "A100,A100"), ("--gpu", "nope"), ("--wait", "-1")):
+        assert not command(monkeypatch, capsys, "validate", path, flag, value)["ok"]
+
+    def submit(name: str, duration: str) -> dict:
+        return command(
+            monkeypatch,
+            capsys,
+            "submit",
+            path,
+            "--account",
+            "alpha",
+            "--run-id",
+            name,
+            "--gpu",
+            "G4",
+            "--wait",
+            duration,
+        )
+
+    assert submit("first", "1h")["phase"] == "queued"
+    assert submit("next", "30m")["phase"] == "waiting_account"
+    assert submit("now", "0")["error"] == "account_busy"
+    items = command(monkeypatch, capsys, "queue", "--account", "alpha")["jobs"]
+    assert [item["id"] for item in items] == ["first", "next"]
+    assert items[1]["targets"] == ["G4"]
+    assert command(monkeypatch, capsys, "cancel", "first")["phase"] == "cancelled"
+    assert command(monkeypatch, capsys, "queue")["jobs"][0]["id"] == "next"
+    assert command(monkeypatch, capsys, "job", "next")["run"]["spec"]["wait_seconds"] == 1800
