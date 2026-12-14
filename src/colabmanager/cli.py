@@ -3,6 +3,7 @@
 import argparse
 import json
 import os
+import re
 import sys
 from importlib.metadata import version
 from pathlib import Path
@@ -11,6 +12,15 @@ from . import accounts, agent, engine, gpuops, handoff, status
 from .jobs import TERMINAL, Experiment, Run, runs
 from .local import Problem, problem
 from .remote import STOP
+
+
+def wait_seconds(value: str | None) -> int | None:
+    if value is None:
+        return None
+    match = re.fullmatch(r"([0-9]+)([smh]?)", value.lower())
+    if not match:
+        raise Problem("invalid_wait", "Use a duration like 30m, 6h, or 0 to disable waiting.")
+    return int(match[1]) * {"": 1, "s": 1, "m": 60, "h": 3600}[match[2]]
 
 
 def account_command(args: argparse.Namespace) -> dict[str, object]:
@@ -42,13 +52,20 @@ def submit(args: argparse.Namespace) -> Run:
         args.run_id,
         alternates=args.alternates,
         thread=agent.current_thread() if args.notify else None,
+        gpu=args.gpu,
+        wait=wait_seconds(args.wait),
     )
 
 
 def run_command(args: argparse.Namespace) -> dict[str, object]:
     if args.command == "validate":
-        spec = Experiment.read(args.manifest)
-        return {"ok": True, "experiment": spec.model_dump()}
+        spec = Experiment.read(args.manifest, args.gpu, wait_seconds(args.wait))
+        return {"ok": True, "experiment": spec.model_dump(), "wait_seconds": spec.wait_limit}
+    if args.command == "queue":
+        return status.queue(args.account)
+    if args.command == "cancel":
+        run = engine.cancel(args.id)
+        return {"ok": True, "id": run.spec.id, "phase": run.phase, "cancel_requested": True}
     if args.command == "history":
         recent = sorted(runs(), key=lambda run: run.created_at, reverse=True)
         return {
@@ -121,6 +138,7 @@ def run_command(args: argparse.Namespace) -> dict[str, object]:
         "id": run.spec.id,
         "status": run.phase,
         "run": run.model_dump(),
+        "queue": status.queue_info(run),
         "artifacts": str(run.artifacts),
     }
     if run.phase == "lab_submitted" and run.spec.lab and args.command == "job":
@@ -154,6 +172,8 @@ def parser() -> argparse.ArgumentParser:
     for name, help_text in {
         "validate": "Check an experiment manifest offline",
         "submit": "Start a new dedicated Colab experiment",
+        "queue": "List local Colab jobs in per-account order, including the active owner",
+        "cancel": "Cancel a waiting or allocating experiment without stopping active training",
         "watch": "Resume monitoring an existing run in the foreground",
         "job": "Read the current run record and GPUOps handoff",
         "history": "List local runs, newest first",
@@ -166,7 +186,11 @@ def parser() -> argparse.ArgumentParser:
         cmd.add_argument("--json", action="store_true")
         if name in {"validate", "submit"}:
             cmd.add_argument("manifest", type=Path)
-        elif name == "history":
+            cmd.add_argument("--gpu", help="Exact GPU or ordered choices, e.g. G4,A100")
+            cmd.add_argument(
+                "--wait", help="Queue duration, e.g. 30m, 6h (GPU default), 0 to disable"
+            )
+        elif name in {"history", "queue"}:
             cmd.add_argument("--account")
         else:
             cmd.add_argument("id")
@@ -182,7 +206,7 @@ def parser() -> argparse.ArgumentParser:
             cmd.add_argument(
                 "--notify",
                 action="store_true",
-                help="Queue pause and error notices in the submitting Codex thread",
+                help="Notify the submitting Codex thread on GPU launch, timeout, pause or error",
             )
             cmd.add_argument("--run-id", help="Override the experiment ID for a new run")
         if name == "resume":
@@ -200,6 +224,8 @@ def parser() -> argparse.ArgumentParser:
 def main() -> int:
     os.umask(0o077)
     os.environ.setdefault("COLAB_CLI_REQUEST_TIMEOUT", "30")
+    # The monitor owns retry timing so it can honor cancellation and the queue deadline.
+    os.environ.setdefault("COLAB_CLI_ASSIGN_RETRIES", "0")
     args = parser().parse_args()
     try:
         result = args.handler(args)

@@ -11,6 +11,8 @@ Start with [cpu.json](../examples/cpu.json) and [counter.py](../examples/counter
 | `id` | Unique local run ID. Use 1–64 lowercase letters, digits, dots, underscores or hyphens. Start with a letter or digit. |
 | `script`, `args` | Python entry point and optional string arguments. The controller invokes an argument vector without a shell. |
 | `hardware` | CPU by default. GPU choices in this release are T4, L4, G4, A100 and H100, subject to the selected account and capacity. |
+| `fallback_gpus` | Optional ordered list of additional acceptable GPUs, for example `["A100", "L4"]` after a primary G4. |
+| `wait_seconds` | Maximum local queue time per Colab session. The GPU default is 21600 seconds, CPU defaults to 0. |
 | `inputs` | Extra files to copy beside the script. List only files needed for this experiment. |
 | `outputs` | Files to download before releasing a successfully completed runtime. |
 | `checkpoint` | Optional single checkpoint file, copied periodically and after completion. |
@@ -24,6 +26,20 @@ Start with [cpu.json](../examples/cpu.json) and [counter.py](../examples/counter
 | `lab` | Optional GPUOps destination. A checkpoint is required. |
 
 File names are flat, distinct, and start with a letter, digit or underscore. Subsequent characters may also include dots and hyphens. The supervisor reserves the prefix `colabmgr-`. Inputs are copied to the local run directory at submission. Dependencies, data outside the input list, and server-specific paths remain the experiment's responsibility.
+
+## GPU queue
+
+`validate` and `submit` accept the same overrides. `--gpu G4` replaces the whole hardware list with a single G4. `--gpu G4,A100` permits either model, in that order, on each round. `--wait` accepts integer seconds or a duration such as `90s`, `30m` or `6h`. Zero disables waiting. These choices carry over to a Colab checkpoint resume, which starts a fresh wait window.
+
+Each account has a local first-in, first-out queue under `COLABMANAGER_HOME`. Only its first monitor requests resources. Followers check local run records. The head checks the budget, GPU eligibility and active assignments before each round. If an external session already occupies the account, the head rechecks once per minute. Other accounts run independently.
+
+`colabmgr queue --json` lists active owners and waiting jobs. Filter it with `--account ALIAS`. The local `position` starts at 1. `attempts` counts requests across candidate models, `target` is the last model tried, and `waited_seconds` stops increasing at allocation. `deadline` and `next_attempt_at` are Unix timestamps in seconds. A deadline takes priority over a later retry. Google controls GPU supply and provides no guaranteed start time.
+
+After temporary capacity failures, the monitor waits 2, 5, 10 and then 15 minutes between rounds. Rate limits defer the entire round, including alternatives. A longer server `Retry-After` takes precedence. After a timeout or HTTP 502/503/504, the monitor checks the original request ID before trying again. It never adopts a separate runtime. A service refusal, authorization failure or depleted balance stops allocation. Waiting never rotates accounts.
+
+Use `colabmgr cancel ID --json` before training starts. A live monitor acknowledges the request on its next check. If a VM arrives after cancellation or expiry, the monitor releases it without uploading the trainer. An in-flight request can outlast the deadline. Use `job ID` to confirm the outcome. The training timer `max_minutes` starts separately on the VM.
+
+With `--notify`, a GPU launch has its own `run.allocation.notification`. Timeout and failure notices go to the original conversation, where the agent can consider an authorized lab job. A timeout alone never submits work to GPUOps.
 
 ## Saving and resuming
 
@@ -93,8 +109,10 @@ Each run has one detached local monitor. With `submit --foreground`, the submitt
 
 | State | Action |
 |---|---|
-| `queued` | Check `run.error` for a login or connectivity problem. Resume with `watch` after correcting it. |
-| `allocation_unknown` | Inspect the account's assignments before creating another run. The tool cannot claim an allocation whose endpoint was never recorded. |
+| `queued`, `waiting_account`, `waiting_gpu` | Inspect `queue`, or use `cancel ID` to withdraw. Reattach a stopped monitor with `watch ID`, preserving its deadline and backoff. |
+| `allocating` | Creation is in progress. On reattachment the monitor checks the stored request ID first. |
+| `timed_out`, `cancelled` | Waiting ended. Review the last reason and check `released` if an endpoint was assigned. |
+| `allocation_unknown` | Reconciliation could not establish ownership. Inspect assignments before creating another run. |
 | `running`, `saving` | Look at progress and the receipt. A lost connection alone never starts another copy or releases a VM. |
 | `syncing`, `releasing` | Check `run.error` and `sync_attempts`. Keep the monitor online for cleanup. Until release is confirmed the instance can consume units. |
 | `failed` | Read the error and check `released`, logs and saved artifacts. A trainer exit code of 0 can still accompany `output_missing`. |

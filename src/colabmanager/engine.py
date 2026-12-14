@@ -12,9 +12,9 @@ from contextlib import contextmanager
 from importlib.resources import files
 from typing import Any
 
-from . import agent, gpuops, guard, handoff
+from . import agent, gpuops, guard, scheduler
 from .colab import Colab, Instance
-from .jobs import TERMINAL, Experiment, Run, run_dir
+from .jobs import TERMINAL, WAITING, Experiment, Run, run_dir
 from .local import Problem, problem
 from .remote import RECEIPT
 
@@ -51,37 +51,24 @@ def launch(vm: Instance, run: Run) -> Future[None]:
 
 def start(run: Run, api: Colab) -> Future[None] | None:
     spec = run.spec
-    if run.phase == "queued":
-        usage = api.usage()
-        run.usage = usage
-        if run.previous:
-            reason = handoff.availability(spec, usage, run.previous[-1].usage.cu_per_hour)
-        elif usage.balance_cu <= spec.reserve_cu:
-            reason = "reserve_reached"
-        elif usage.assignments:
-            reason = "account_busy"
-        elif spec.hardware in (usage.ineligible_gpus or []):
-            reason = "hardware_ineligible"
-        else:
-            reason = "ready"
-        if reason != "ready":
-            run.phase, run.error = "blocked", reason
-            run.save()
-            return None
-        run.phase, run.error = "allocating", None
-        run.save()
-        try:
-            vm = api.allocate(spec.hardware)
-        except Exception as exc:
-            run.error = problem(exc).code
-            run.phase = "blocked" if run.error == "allocation_refused" else "allocation_unknown"
-            run.save()
+    vm: Instance | None
+    if run.phase == "staging":
+        vm = api.instances()[str(run.endpoint)]
+    else:
+        vm = scheduler.acquire(run, api)
+        if vm is None:
             return None
         run.endpoint = vm.endpoint
-        run.phase = "staging"
+        run.allocation.reason = None
+        scheduler.finish(run, "staging")
+    # A slow request may have succeeded after the user cancelled or time ran out.
+    run.failure = scheduler.stop_reason(run)
+    if vm.hardware != (run.allocation.target or spec.hardware):
+        run.failure = "hardware_mismatch"
+    if run.failure:
+        run.phase = "releasing"
         run.save()
-    else:
-        vm = api.instances()[str(run.endpoint)]
+        return None
     try:
         for name in spec.uploads:
             vm.upload(run.folder / "inputs" / name, name)
@@ -95,7 +82,9 @@ def start(run: Run, api: Colab) -> Future[None] | None:
     run.phase = "running"
     run.last_activity = time.time()
     run.save()
-    return launch(vm, run)
+    execution = launch(vm, run)
+    agent.started(run)
+    return execution
 
 
 def collect(run: Run, vm: Instance, receipt: dict[str, Any]) -> None:
@@ -139,7 +128,10 @@ def collect(run: Run, vm: Instance, receipt: dict[str, Any]) -> None:
 def released(run: Run, *, lost: bool = False) -> None:
     run.released = True
     run.save_in_minutes = None
-    if run.failure:
+    if run.failure in {"cancelled", "wait_timeout"}:
+        run.phase = "cancelled" if run.failure == "cancelled" else "timed_out"
+        run.error = run.failure
+    elif run.failure:
         run.phase, run.error = "failed", run.failure
     elif lost:
         run.phase, run.error = "lost", "instance_lost"
@@ -253,10 +245,24 @@ def watch(run_id: str) -> Run:
         return result
 
 
+def cancel(run_id: str) -> Run:
+    """Signal a live monitor, or finish cancellation here if it has stopped."""
+    run = Run.load(run_id)
+    if run.phase not in WAITING and run.phase != "allocating":
+        raise Problem("not_waiting", "Cancel is only for queued or allocating jobs.")
+    (run.folder / scheduler.CANCEL).touch()
+    try:
+        with locked_run(run_id) as current:
+            if current.phase in WAITING or current.phase == "allocating":
+                return monitor(current)
+            return current
+    except Problem as exc:
+        if exc.code != "already_watching":
+            raise
+        return Run.load(run_id)
+
+
 def monitor(run: Run) -> Run:
-    if run.phase == "allocating":
-        run.phase, run.error = "allocation_unknown", "interrupted_allocation"
-        run.save()
     execution = None
     api = None
     consecutive_errors = 0
@@ -264,22 +270,33 @@ def monitor(run: Run) -> Run:
         if run.phase in {"lab_pending", "lab_unknown"}:
             finish_handoff(run)
             return run
+        if run.phase in WAITING:
+            scheduler.wait_for_turn(run)
+            if run.phase in TERMINAL:
+                return run
         try:
             if api is None:
                 api = Colab(run.account)
-            if run.phase in {"queued", "staging"}:
+            if run.phase in WAITING or run.phase in {"staging", "allocating"}:
                 execution = start(run, api)
                 if run.phase in TERMINAL:
                     return run
+                if run.phase in WAITING:
+                    continue
                 if execution:
                     time.sleep(2)
             tick(run, api, execution)
             consecutive_errors = 0
         except Exception as exc:
+            if run.phase in WAITING:
+                scheduler.preflight_error(run, exc)
+                api = None
+                continue
+            if run.phase == "allocating":
+                scheduler.finish(run, "allocation_unknown", problem(exc).code)
+                return run
             run.error = problem(exc).code
             run.save()
-            if run.phase == "queued":
-                return run
             consecutive_errors += 1
             if run.phase == "releasing" or consecutive_errors >= 2:
                 agent.warn(run, run.error)

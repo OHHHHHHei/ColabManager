@@ -48,6 +48,18 @@ colabmgr history --json
 
 The example counts to 16, writes a checkpoint and a result, then releases its runtime. Find downloaded files at the `artifacts` path returned by `job`. Use a fresh `--run-id` for an intentional repeat. A queued response means the local monitor has been launched. See `job` for the actual allocation and execution status.
 
+## Wait for a GPU
+
+Use `--gpu G4` for a strict request. If both models suit the experiment, use `--gpu G4,A100` to try them in that order. With your own manifest, run the following commands in Codex. Omit `--notify` outside a Codex conversation.
+
+```sh
+colabmgr validate train.json --gpu G4,A100 --wait 2h --json
+colabmgr submit train.json --account research --gpu G4,A100 --wait 2h --notify --json
+colabmgr queue --account research --json
+```
+
+The [local queue](docs/experiments.md#gpu-queue) serves one job at a time per account. The wait limit defaults to six hours for GPUs and zero for CPU. Use `--wait 0` for a single round. A successful allocation starts training automatically. Use `colabmgr cancel ID --json` to withdraw a waiting request. Check `job ID` for confirmation, especially if an allocation was already in flight.
+
 ## Agent-assisted budget handoff
 
 For a project with three authorized, funded accounts, run the [PyTorch CPU example](examples/linear.py) from a Codex conversation. Replace the aliases with your own. This creates a real runtime.

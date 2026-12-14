@@ -20,6 +20,22 @@ colabmgr status --json
 
 每个账号独立保存凭证，访问令牌会自动刷新。授权失效时使用 `colabmgr account login research`，忘记本地登录使用 `colabmgr account remove research`。原有官方 CLI 登录、本地实验历史和 Google 端授权不会被移除。
 
+## 指定 GPU 和排队
+
+用 `--gpu G4` 只等 G4。如果实验在两种卡上都能跑，用 `--gpu G4,A100` 按这个顺序尝试。拿到卡后监控器会直接上传文件并启动训练。以下命令假设你已经准备好 `train.json`，在 Codex 外运行时省略 `--notify`。
+
+```sh
+colabmgr validate train.json --gpu G4,A100 --wait 2h --json
+colabmgr submit train.json --account research --gpu G4,A100 --wait 2h --notify --json
+colabmgr queue --account research --json
+```
+
+GPU 默认最多等 6 小时，CPU 默认不等待。用 `--wait 0` 只试一轮。同一账号按提交顺序排队，只有队首会申请实例。等待账号空闲的时间也计入时限。队列位次只反映本机任务的顺序，Google 的实际供卡时间未知。
+
+用 `colabmgr cancel ID --json` 取消等待，再看 `job ID` 确认结果。如果申请还在途中，监控器会先确认结果，释放迟到的专属实例。已开始训练的任务仍用 `pause` 请求保存。
+
+临时缺卡后依次等待 2、5、10、15 分钟，之后每 15 分钟再试。服务端要求更长冷却时间时按其要求等待。权限或额度受限时停止。申请结果无法核实时保留 `allocation_unknown`，由 Agent 检查。启用 `--notify` 会在训练启动、等待超时或失败时通知原会话。详情见[队列说明](docs/experiments.md#gpu-queue)。
+
 ## 让 Agent 接手续训
 
 在 Codex 会话里用自己的账号别名提交[小型 PyTorch 训练](examples/linear.py)。示例会创建真实的 CPU 实例，可能消耗计算额度。
@@ -45,7 +61,7 @@ colabmgr resume linear-demo --account second --json
 
 ## 异常保护与多 Agent 调度
 
-同一台控制机上共享数据目录的 Agent 可以并行使用不同账号。提交和续训都会先预留目标账号。遇到 `account_busy` 时，可通过 `status` 的 `reserved_by` 查看对应实验。Google 已报告有其他实例的账号也会跳过，外部实例保持原样。
+同一台控制机上共享数据目录的 Agent 可以并行使用不同账号。`status` 的 `reserved_by` 显示队首实验。Google 已报告有其他实例时，允许等待的任务会定期复查，外部实例保持原样。
 
 | 触发条件 | 默认处理 |
 |---|---|

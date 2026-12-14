@@ -1,13 +1,16 @@
 """Adapter for the pinned google-colab-cli package. Keep proxy credentials in memory."""
 
 import contextlib
+import time
 import uuid
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any
 
 from colab_cli.client import (
     TUN_ENDPOINT,
     Accelerator,
+    Assignment,
     Client,
     Prod,
     TooManyAssignmentsError,
@@ -21,6 +24,29 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from .accounts import connect
 from .local import Problem
+
+
+def retry_after(error: Exception) -> float:
+    """The server can supply either a delay in seconds or an HTTP date."""
+    response = getattr(error, "response", None)
+    value = response.headers.get("Retry-After") if response is not None else None
+    if not value:
+        return 0
+    if value.isdecimal():
+        return float(value)
+    try:
+        return max(0, parsedate_to_datetime(value).timestamp() - time.time())
+    except (ValueError, TypeError, OverflowError):
+        return 0
+
+
+def _options(hardware: str) -> dict[str, Any]:
+    accelerator = Accelerator.NONE if hardware == "CPU" else Accelerator(hardware)
+    return {
+        "variant": Variant.DEFAULT if hardware == "CPU" else Variant.GPU,
+        "accelerator": accelerator,
+        "shape": resolve_assign_shape(accelerator),
+    }
 
 
 class Usage(BaseModel):
@@ -88,18 +114,25 @@ class Colab:
             for a in self.client.list_assignments()
         }
 
-    def allocate(self, hardware: str) -> Instance:
-        accelerator = Accelerator.NONE if hardware == "CPU" else Accelerator(hardware)
-        variant = Variant.DEFAULT if hardware == "CPU" else Variant.GPU
+    def lookup(self, hardware: str, request_id: str) -> Instance | None:
+        """Use the same read-only reconciliation as Client.assign, without a new POST."""
+        result = self.client._get_assignment(uuid.UUID(request_id), **_options(hardware))
+        return Instance(result, hardware) if isinstance(result, Assignment) else None
+
+    def allocate(self, hardware: str, request_id: str) -> Instance:
         try:
-            assignment = self.client.assign(
-                uuid.uuid4(),
-                variant=variant,
-                accelerator=accelerator,
-                shape=resolve_assign_shape(accelerator),
-            )
+            assignment = self.client.assign(uuid.UUID(request_id), **_options(hardware))
         except TooManyAssignmentsError as exc:
+            # A generic 412 can also mean a usage limit. Only retry explicit shortages.
+            body = str(getattr(exc.__context__, "response_body", "")).lower()
+            if any(
+                key in body for key in ("insufficient capacity", "no capacity", "out_of_capacity")
+            ):
+                raise Problem("capacity_unavailable", "No capacity for this GPU.") from exc
             raise Problem("allocation_refused", "Colab refused the requested allocation.") from exc
+        actual = getattr(assignment, "accelerator", None)
+        if actual is not None:
+            hardware = "CPU" if actual == Accelerator.NONE else actual.value
         return Instance(assignment, hardware)
 
     def release(self, endpoint: str) -> None:

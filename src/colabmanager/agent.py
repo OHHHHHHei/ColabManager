@@ -31,6 +31,21 @@ def _send(run: Run, message: str) -> Notification:
     return "queued" if process.returncode == 0 else "failed"
 
 
+def started(run: Run) -> None:
+    entry = run.allocation
+    if entry.notification or not (run.folder / "codex-thread").exists():
+        return
+    if run.spec.hardware == "CPU" and not run.spec.wait_limit:
+        return
+    entry.notification = _send(
+        run,
+        f"[ColabManager] {run.spec.id} on {run.account} acquired {entry.target} "
+        f"and launched after {entry.attempts} attempt(s). Check colabmgr job {run.spec.id} --json. "
+        "Monitoring is active. Do not start a duplicate run.",
+    )
+    run.save()
+
+
 def warn(run: Run, reason: str) -> None:
     """Record the first incident immediately, independently of the final notice."""
     if run.warning:
@@ -51,7 +66,7 @@ def notify(run: Run) -> None:
     route = run.folder / "codex-thread"
     if not route.exists() or run.notification not in {None, "failed"}:
         return
-    if run.phase not in {"paused", "failed"} and not run.error:
+    if run.phase == "cancelled" or (run.phase not in {"paused", "failed"} and not run.error):
         return
 
     name = run.spec.id
@@ -60,6 +75,11 @@ def notify(run: Run) -> None:
         f"({run.error or run.pause_reason or run.exit_code}). Check colabmgr job {name} --json. "
         "Ignore this event if the account or phase has changed. "
     )
+    if run.phase == "timed_out":
+        message += (
+            f"The local wait for {', '.join(run.spec.targets)} expired. "
+            "Report the reason and any authorized lab option. Do not resubmit automatically."
+        )
     if run.phase in {"paused", "lost"} and run.pause_reason == "budget" and run.alternates:
         message += (
             f"Check checkpoint availability with colabmgr plan {name} --json. "
