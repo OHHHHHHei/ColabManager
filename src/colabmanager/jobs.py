@@ -1,0 +1,185 @@
+"""Experiment inputs and durable controller records."""
+
+import shutil
+from pathlib import Path
+from typing import Annotated, Literal, Self
+
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
+
+from .colab import Usage
+from .local import Problem, identifier, root, timestamp, write_json
+
+Filename = Annotated[str, Field(pattern=r"^[a-zA-Z0-9_][a-zA-Z0-9_.-]*$")]
+
+
+class Lab(BaseModel):
+    """A prepared GPUOps host and a parent directory for per-run workspaces."""
+
+    model_config = ConfigDict(extra="forbid")
+    host: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+    directory: str = Field(pattern=r"^/[a-zA-Z0-9_/.-]+$")
+    python: str = "python3"
+    resume_flag: str = "--resume"
+    memory_mib: int = Field(default=0, ge=0)
+    gpu_count: int = Field(default=1, ge=1)
+    exclusive: bool = True
+
+    @model_validator(mode="after")
+    def shared_memory(self) -> Self:
+        if not self.exclusive and self.memory_mib == 0:
+            raise ValueError("Shared GPUOps jobs require a positive memory_mib per GPU")
+        return self
+
+    @field_validator("host")
+    @classmethod
+    def explicit_target(cls, value: str) -> str:
+        if value == "auto":
+            raise ValueError("A checkpoint needs a named destination")
+        return value
+
+
+class Experiment(BaseModel):
+    """Paths are flat file names beside the manifest. Uploads are explicit."""
+
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+    id: str = Field(pattern=r"^[a-z0-9][a-z0-9._-]{0,63}$")
+    script: Filename
+    hardware: Literal["CPU", "T4", "L4", "A100", "G4", "H100"] = "CPU"
+    args: list[str] = []
+    inputs: list[Filename] = []
+    outputs: list[Filename] = []
+    checkpoint: Filename | None = None
+    lab: Lab | None = None
+    reserve_cu: float = Field(default=0, ge=0)
+    save_minutes: float = Field(default=15, ge=0)
+    max_minutes: float | None = Field(default=None, gt=0)
+    poll_seconds: int = Field(default=60, ge=5)
+
+    @property
+    def uploads(self) -> list[str]:
+        return [self.script, *self.inputs]
+
+    @model_validator(mode="after")
+    def distinct_files(self) -> Self:
+        if self.lab and not self.checkpoint:
+            raise ValueError("A lab destination requires a checkpoint")
+        names = self.uploads + self.outputs + ([self.checkpoint] if self.checkpoint else [])
+        if any(name.startswith("colabmgr-") for name in names):
+            raise ValueError("File names starting with colabmgr- are reserved for the supervisor")
+        if len(set(names)) != len(names):
+            raise ValueError("Script, inputs, outputs and checkpoint must be distinct files")
+        return self
+
+    def save_in(self, usage: Usage) -> float | None:
+        if usage.balance_cu <= self.reserve_cu:
+            return 0.0
+        remaining = usage.minutes(self.reserve_cu)
+        return None if remaining is None else max(0.0, remaining - self.save_minutes)
+
+    @classmethod
+    def read(cls, manifest: Path) -> Self:
+        try:
+            spec = cls.model_validate_json(manifest.read_text())
+        except ValidationError as exc:
+            issue = exc.errors(include_input=False)[0]
+            field = ".".join(str(item) for item in issue["loc"]) or "manifest"
+            raise Problem("invalid_manifest", f"{field} — {issue['msg']}") from exc
+        for name in spec.uploads:
+            if not (manifest.parent / name).is_file():
+                raise Problem("missing_input", f"Missing input {name}.")
+        return spec
+
+
+def run_dir(run_id: str) -> Path:
+    return root() / "runs" / identifier(run_id)
+
+
+Phase = Literal[
+    "queued",
+    "allocating",
+    "staging",
+    "running",
+    "saving",
+    "syncing",
+    "releasing",
+    "lab_pending",
+    "lab_unknown",
+    "lab_submitted",
+    "succeeded",
+    "failed",
+    "paused",
+    "lost",
+    "blocked",
+    "allocation_unknown",
+]
+TERMINAL = {
+    "succeeded",
+    "failed",
+    "lost",
+    "paused",
+    "lab_submitted",
+    "blocked",
+    "allocation_unknown",
+}
+
+
+class Run(BaseModel):
+    """Persist an endpoint, never the session object containing its proxy token."""
+
+    spec: Experiment
+    account: str
+    phase: Phase = "queued"
+    endpoint: str | None = None
+    created_at: str = Field(default_factory=timestamp)
+    updated_at: str = Field(default_factory=timestamp)
+    released: bool = False
+    exit_code: int | None = None
+    checkpoint_version: int | None = None
+    progress: dict[str, object] | None = None
+    usage: Usage | None = None
+    save_in_minutes: float | None = None
+    error: str | None = None
+    lab_run_id: str | None = None
+
+    @property
+    def folder(self) -> Path:
+        return run_dir(self.spec.id)
+
+    @property
+    def artifacts(self) -> Path:
+        return self.folder / "artifacts"
+
+    def save(self) -> None:
+        self.updated_at = timestamp()
+        write_json(self.folder / "run.json", self.model_dump())
+
+    @classmethod
+    def load(cls, run_id: str) -> Self:
+        path = run_dir(run_id) / "run.json"
+        if not path.exists():
+            raise Problem("unknown_run", f"No local record for {run_id}.")
+        return cls.model_validate_json(path.read_text())
+
+    @classmethod
+    def prepare(cls, manifest: Path, alias: str, run_id: str | None = None) -> Self:
+        spec = Experiment.read(manifest)
+        if run_id is not None:
+            spec.id = identifier(run_id)
+        run = cls(spec=spec, account=identifier(alias))
+        try:
+            run.folder.mkdir(parents=True)
+        except FileExistsError as exc:
+            raise Problem(
+                "run_exists", f"Inspect the existing run with colabmgr job {spec.id}."
+            ) from exc
+        run.artifacts.mkdir()
+        files = run.folder / "inputs"
+        files.mkdir()
+        for name in spec.uploads:
+            shutil.copyfile(manifest.parent / name, files / name)
+        run.save()
+        return run
+
+
+def runs() -> list[Run]:
+    return [Run.load(p.parent.name) for p in sorted((root() / "runs").glob("*/run.json"))]

@@ -1,0 +1,18 @@
+{
+  "id": "counter-resume",
+  "hardware": "CPU",
+  "script": "counter.py",
+  "args": ["--steps", "20"],
+  "checkpoint": "checkpoint.json",
+  "outputs": ["result.json"],
+  "lab": {
+    "host": "gpu-server",
+    "directory": "/srv/experiments/colabmanager",
+    "python": "python3",
+    "resume_flag": "--resume",
+    "exclusive": false,
+    "memory_mib": 16
+  },
+  "max_minutes": 0.12,
+  "poll_seconds": 5
+}

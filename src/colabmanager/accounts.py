@@ -81,3 +81,13 @@ def connect(alias: str) -> AuthorizedSession:
         credentials.refresh(Request())
         keyring.set_password(SERVICE, alias, credentials.to_json())
     return AuthorizedSession(credentials)
+
+
+def forget(alias: str) -> None:
+    """Remove only this application's local login."""
+    path = profile(alias)
+    if not path.exists():
+        raise Problem("unknown_account", f"No registered account named {alias}.")
+    if keyring.get_password(SERVICE, alias) is not None:
+        keyring.delete_password(SERVICE, alias)
+    path.unlink()

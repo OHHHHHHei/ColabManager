@@ -1,0 +1,61 @@
+"""Small standard-library supervisor executed inside the allocated Colab kernel."""
+
+import json
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+RECEIPT = "colabmgr-receipt.json"
+STOP = "colabmgr-save"
+LOG = "colabmgr-output.log"
+
+
+def supervise(
+    directory: str,
+    argv: list[str],
+    checkpoint: str | None,
+    max_minutes: float | None,
+) -> None:
+    """Publish bounded observations even when the controller's socket disconnects."""
+    work = Path(directory)
+    log = work / LOG
+    stop = work / STOP
+    receipt = work / RECEIPT
+    env = dict(os.environ, COLABMGR_STOP=str(stop))
+    if checkpoint:
+        env["COLABMGR_CHECKPOINT"] = str(work / checkpoint)
+    start = time.monotonic()
+    with log.open("wb") as stream:
+        process = subprocess.Popen(
+            [sys.executable, "-u", *argv],
+            cwd=work,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=stream,
+            stderr=subprocess.STDOUT,
+        )
+    while True:
+        code = process.poll()
+        if code is None and max_minutes and time.monotonic() - start >= max_minutes * 60:
+            stop.touch(exist_ok=True)
+        with log.open("rb") as output:
+            output.seek(max(0, log.stat().st_size - 65536))
+            tail = output.read().decode("utf-8", errors="replace")
+        saved = None
+        if checkpoint and (work / checkpoint).is_file():
+            saved = (work / checkpoint).stat().st_mtime_ns
+        data = {
+            "exit_code": code,
+            "stop_requested": stop.exists(),
+            "checkpoint_version": saved,
+            "log": tail,
+            "timestamp": time.time(),
+        }
+        partial = receipt.with_suffix(".tmp")
+        partial.write_text(json.dumps(data))
+        partial.replace(receipt)
+        if code is not None:
+            return
+        time.sleep(2)

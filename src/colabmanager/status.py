@@ -3,8 +3,10 @@
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
+from . import gpuops
 from .accounts import aliases
 from .colab import Colab
+from .jobs import TERMINAL, runs
 from .local import problem, timestamp
 
 
@@ -46,4 +48,33 @@ def overview(args: Any) -> dict[str, Any]:
     selected = [args.account] if args.account else aliases()
     with ThreadPoolExecutor(max_workers=6) as workers:
         rows = list(workers.map(snapshot, selected))
-    return {"ok": all(not row["errors"] for row in rows), "accounts": rows}
+    active = [run for run in runs() if run.account in selected and run.phase not in TERMINAL]
+    for row in rows:
+        owned = {
+            run.endpoint: run.spec.id
+            for run in active
+            if run.account == row["account"] and not run.released
+        }
+        for vm in row["instances"] or []:
+            vm["managed_run"] = owned.get(vm["endpoint"])
+    result: dict[str, Any] = {
+        "ok": all(not row["errors"] for row in rows),
+        "accounts": rows,
+        "jobs": [
+            {
+                "id": run.spec.id,
+                "account": run.account,
+                "phase": run.phase,
+                "progress": run.progress,
+                "error": run.error,
+                "updated_at": run.updated_at,
+                "save_in_minutes": run.save_in_minutes,
+            }
+            for run in active
+        ],
+    }
+    if args.with_lab:
+        lab = gpuops.fleet()
+        result["lab"] = lab
+        result["ok"] = result["ok"] and all(item["ok"] for item in lab.values())
+    return result

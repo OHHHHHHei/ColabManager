@@ -1,18 +1,26 @@
-"""Command-line entry point."""
+"""Manage Colab accounts, experiments and GPUOps handoffs."""
 
 import argparse
 import json
 import os
 import sys
 from importlib.metadata import version
+from pathlib import Path
 
-from . import accounts, status
+from . import accounts, engine, gpuops, status
+from .jobs import TERMINAL, Experiment, Run, runs
 from .local import Problem, problem
+from .remote import STOP
 
 
 def account_command(args: argparse.Namespace) -> dict[str, object]:
     if args.action == "list":
         return {"ok": True, "accounts": accounts.aliases()}
+    if args.action == "remove":
+        if any(r.account == args.alias and r.phase not in TERMINAL for r in runs()):
+            raise Problem("active_runs", "Finish monitoring active runs before removing the login.")
+        accounts.forget(args.alias)
+        return {"ok": True, "removed": args.alias}
     renew = args.action == "login"
     for alias in args.aliases:
         if accounts.profile(alias).exists() != renew:
@@ -24,22 +32,116 @@ def account_command(args: argparse.Namespace) -> dict[str, object]:
     return {"ok": True, "accounts": args.aliases}
 
 
+def run_command(args: argparse.Namespace) -> dict[str, object]:
+    if args.command == "validate":
+        spec = Experiment.read(args.manifest)
+        return {"ok": True, "experiment": spec.model_dump()}
+    if args.command == "history":
+        recent = sorted(runs(), key=lambda run: run.created_at, reverse=True)
+        return {
+            "ok": True,
+            "jobs": [
+                {
+                    "id": r.spec.id,
+                    "account": r.account,
+                    "phase": r.phase,
+                    "created_at": r.created_at,
+                    "error": r.error,
+                    "lab_run_id": r.lab_run_id,
+                }
+                for r in recent
+                if not args.account or r.account == args.account
+            ],
+        }
+    if args.command == "submit":
+        if not accounts.profile(args.account).exists():
+            raise Problem("unknown_account", "Register the selected account first.")
+        run = Run.prepare(args.manifest.resolve(), args.account, args.run_id)
+        if not args.foreground:
+            engine.spawn_monitor(run.spec.id)
+            return {"ok": True, "id": run.spec.id, "phase": "queued"}
+        run = engine.watch(run.spec.id)
+    elif args.command == "watch":
+        run = engine.watch(args.id)
+    else:
+        run = Run.load(args.id)
+    if args.command == "pause":
+        if run.phase not in {"running", "saving"} or not run.spec.checkpoint:
+            raise Problem("not_pausable", "Pause requires a running checkpoint-capable trainer.")
+        (run.folder / STOP).touch()
+        return {"ok": True, "id": run.spec.id, "save_requested": True}
+    if args.command == "logs":
+        if run.phase == "lab_submitted" and run.spec.lab and not args.colab:
+            lab = gpuops.invoke("logs", str(run.lab_run_id), "--server", run.spec.lab.host)
+            return {
+                "ok": lab["ok"],
+                "id": run.spec.id,
+                "log": lab.get("content", ""),
+                "error": lab.get("error_code"),
+                "lab_run_id": run.lab_run_id,
+            }
+        tail = run.folder / "tail.log"
+        return {"ok": True, "id": run.spec.id, "log": tail.read_text() if tail.exists() else ""}
+    ok = args.command == "job" or run.phase in {"succeeded", "paused", "lab_submitted"}
+    result: dict[str, object] = {
+        "ok": ok,
+        "id": run.spec.id,
+        "status": run.phase,
+        "run": run.model_dump(),
+        "artifacts": str(run.artifacts),
+    }
+    if run.phase == "lab_submitted" and run.spec.lab and args.command == "job":
+        lab = gpuops.invoke("job", str(run.lab_run_id), "--server", run.spec.lab.host)
+        result["lab"] = lab
+        result["ok"] = lab["ok"]
+        result["status"] = lab.get("job", {}).get("status", "unknown")
+    return result
+
+
 def parser() -> argparse.ArgumentParser:
     cli = argparse.ArgumentParser(prog="colabmgr", description=__doc__)
     cli.add_argument("--version", action="version", version=version("colabmanager"))
     commands = cli.add_subparsers(required=True, dest="command")
     overview = commands.add_parser("status", help="Inspect accounts without allocating a runtime")
     overview.add_argument("--account")
+    overview.add_argument("--with-lab", action="store_true")
     overview.add_argument("--json", action="store_true")
     overview.set_defaults(handler=status.overview)
     account = commands.add_parser("account", help="Manage local Google account aliases")
     account.set_defaults(handler=account_command)
     actions = account.add_subparsers(required=True, dest="action")
+    remove = actions.add_parser("remove", help="Forget a local login without touching VMs")
+    remove.add_argument("alias")
+    remove.add_argument("--json", action="store_true")
     for name in ("add", "login", "list"):
         action = actions.add_parser(name)
         if name != "list":
             action.add_argument("aliases", nargs="+", metavar="ALIAS")
         action.add_argument("--json", action="store_true")
+    for name, help_text in {
+        "validate": "Check an experiment manifest offline",
+        "submit": "Start a new dedicated Colab experiment",
+        "watch": "Resume monitoring an existing run in the foreground",
+        "job": "Read the current run record and GPUOps handoff",
+        "history": "List local runs, newest first",
+        "logs": "Read bounded output for the current execution",
+        "pause": "Request a cooperative save and exit",
+    }.items():
+        cmd = commands.add_parser(name, help=help_text)
+        cmd.add_argument("--json", action="store_true")
+        if name in {"validate", "submit"}:
+            cmd.add_argument("manifest", type=Path)
+        elif name == "history":
+            cmd.add_argument("--account")
+        else:
+            cmd.add_argument("id")
+        if name == "submit":
+            cmd.add_argument("--account", required=True)
+            cmd.add_argument("--run-id", help="Override the experiment ID for a new run")
+            cmd.add_argument("--foreground", action="store_true")
+        if name == "logs":
+            cmd.add_argument("--colab", action="store_true", help="Read the original Colab log")
+        cmd.set_defaults(handler=run_command)
     return cli
 
 

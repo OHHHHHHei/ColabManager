@@ -1,3 +1,4 @@
+import json
 from argparse import Namespace
 from unittest.mock import MagicMock, patch
 
@@ -19,8 +20,6 @@ def test_adapter_keeps_eligibility_without_extra_requests() -> None:
     }
     with patch("colabmanager.colab.connect") as connect:
         request = connect.return_value.request
-        import json
-
         request.return_value.text = json.dumps(response)
         usage = Colab("a").usage()
         request.assert_called_once()

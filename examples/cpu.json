@@ -1,0 +1,10 @@
+{
+  "id": "counter-demo",
+  "hardware": "CPU",
+  "script": "counter.py",
+  "args": ["--steps", "16"],
+  "checkpoint": "checkpoint.json",
+  "outputs": ["result.json"],
+  "reserve_cu": 1,
+  "poll_seconds": 5
+}
