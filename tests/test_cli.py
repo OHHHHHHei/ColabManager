@@ -5,6 +5,8 @@ from pathlib import Path
 import pytest
 
 from colabmanager import cli
+from colabmanager.colab import Usage
+from colabmanager.handoff import Candidate
 from colabmanager.jobs import Run
 
 EXAMPLES = Path(__file__).resolve().parents[1] / "examples"
@@ -60,3 +62,46 @@ def test_job_shows_current_lab_status_and_logs(
     )
     assert command(monkeypatch, capsys, "job", run.spec.id)["status"] == "succeeded"
     assert command(monkeypatch, capsys, "logs", run.spec.id)["log"] == "Starting from step 1"
+
+
+def test_agent_workflow(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture) -> None:
+    for name in ("alpha", "beta", "gamma"):
+        profile = cli.accounts.profile(name)
+        profile.parent.mkdir(exist_ok=True)
+        profile.touch()
+    started = []
+    monkeypatch.setattr(cli.engine, "spawn_monitor", started.append)
+    args = (
+        "submit",
+        str(EXAMPLES / "cpu.json"),
+        "--account",
+        "alpha",
+        "--alternates",
+        "beta",
+        "gamma",
+        "--notify",
+    )
+    monkeypatch.delenv("CODEX_THREAD_ID", raising=False)
+    assert command(monkeypatch, capsys, *args)["error"] == "unbound_agent"
+    monkeypatch.setenv("CODEX_THREAD_ID", "test-thread")
+    monkeypatch.setattr(cli.agent.shutil, "which", lambda _: "codex")
+    result = command(monkeypatch, capsys, *args)
+    run = Run.load(result["id"])
+    assert started == [run.spec.id]
+    assert (run.folder / "codex-thread").read_text() == "test-thread"
+    assert command(monkeypatch, capsys, "plan", run.spec.id)["error"] == "not_ready"
+
+    run.usage = Usage(balance_cu=2, cu_per_hour=4, assignments=1)
+    run.pause_reason, run.exit_code, run.checkpoint_version = "budget", 75, 2
+    (run.artifacts / "checkpoint.json").write_text('{"step": 2}')
+    cli.engine.released(run)
+    monkeypatch.setattr(
+        cli.handoff,
+        "inspect",
+        lambda alias, *_: Candidate(account=alias, reason="ready", balance_cu=100),
+    )
+    assert command(monkeypatch, capsys, "plan", run.spec.id)["recommended_account"] == "beta"
+    resume = ("resume", run.spec.id, "--account", "beta")
+    assert command(monkeypatch, capsys, *resume)["account"] == "beta"
+    assert command(monkeypatch, capsys, *resume)["error"] == "not_ready"
+    assert started == [run.spec.id, run.spec.id]

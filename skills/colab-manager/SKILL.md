@@ -1,6 +1,6 @@
 ---
 name: colab-manager
-description: Inspect Google Colab account budgets and runtimes, submit and monitor checkpointed experiments, and follow their GPUOps lab handoffs with colabmgr.
+description: Inspect Colab accounts, run checkpointed experiments and handle ColabManager budget notices in the original chat. Resume authorized work on a funded Colab account or the configured GPUOps lab.
 ---
 
 # Colab experiments
@@ -15,5 +15,15 @@ For unattended training, use a framework callback to publish a complete checkpoi
 
 - Validate with `colabmgr validate FILE --json`. To run, use `colabmgr submit FILE --account ALIAS --json`. A queued response is local acceptance. Keep the ID.
 - Read `colabmgr job ID --json` and `colabmgr logs ID --json`. For a lab handoff, use top-level `status` and `lab.job`. Use the returned server and run ID for GPUOps follow-ups. `logs ID --colab --json` reads the original Colab tail.
-- `colabmgr pause ID --json` requests a cooperative save. It can start the configured handoff. If the controller stopped, reattach with `colabmgr watch ID --json`. An uncertain allocation or execution calls for inspecting the original job and assignments before taking action.
+- `colabmgr pause ID --json` requests a cooperative save. Without alternates it can start an existing lab handoff. If the controller stopped, reattach with `colabmgr watch ID --json`. An uncertain allocation or execution calls for inspecting the original job and assignments before taking action.
 - External sessions have no managed run ID. Leave them alone. A missing log or idle indicator alone cannot establish completion.
+
+## Agent handoff
+
+When the user authorizes multiple funded accounts for one experiment, include exactly those aliases at submission. In Codex use `colabmgr submit FILE --account A --alternates B C --notify --json`. Set the project's CU reserve, save window and optional prepared lab in the manifest. The trainer needs to accept `--resume CHECKPOINT` or its configured equivalent. The monitor saves and releases before queuing a pause notice. Keep the original ID throughout.
+
+On a ColabManager notice, read `colabmgr job ID --json`. An outdated account or phase means this decision has already passed. Do not repeat it. For a released budget pause, read `colabmgr plan ID --json` and check that the destination suits this experiment. Follow the user's existing authorization without waiting for another confirmation.
+
+- Resume on a ready account, normally `recommended_account`, with `colabmgr resume ID --account ALIAS --json`. Check the job and logs for restored progress.
+- Only when the plan offers `lab_host`, use `colabmgr resume ID --lab --foreground --json`. Register the accepted lab job for GPUOps follow-up in this chat.
+- If neither is offered, keep the checkpoint and report the specific obstacle. Do not treat sign-in errors, a busy account, a runtime cutoff or a service refusal as insufficient budget. Honor intentional user pauses.

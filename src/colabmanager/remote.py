@@ -26,6 +26,9 @@ def supervise(
     env = dict(os.environ, COLABMGR_STOP=str(stop))
     if checkpoint:
         env["COLABMGR_CHECKPOINT"] = str(work / checkpoint)
+    # A restored input is not evidence that the new trainer saved its state.
+    path = work / checkpoint if checkpoint else None
+    initial = path.stat().st_mtime_ns if path and path.is_file() else None
     start = time.monotonic()
     with log.open("wb") as stream:
         process = subprocess.Popen(
@@ -44,8 +47,10 @@ def supervise(
             output.seek(max(0, log.stat().st_size - 65536))
             tail = output.read().decode("utf-8", errors="replace")
         saved = None
-        if checkpoint and (work / checkpoint).is_file():
-            saved = (work / checkpoint).stat().st_mtime_ns
+        if path and path.is_file():
+            version = path.stat().st_mtime_ns
+            if version != initial:
+                saved = version
         data = {
             "exit_code": code,
             "stop_requested": stop.exists(),

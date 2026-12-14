@@ -2,7 +2,7 @@
 
 [简体中文](README.zh-CN.md) · [Experiment guide](docs/experiments.md) · [Agent skill](skills/colab-manager/SKILL.md) · [Contributing](CONTRIBUTING.md)
 
-Manage your own Google Colab accounts from one terminal. See compute-unit balances and eligible GPUs, run Python experiments in dedicated runtimes, and resume a checkpoint on a lab server through [GPUOps](https://github.com/OHHHHHHei/GPUOps).
+Manage your own Google Colab accounts from one terminal. Inspect budgets and eligible GPUs, run Python experiments and let an agent resume a saved checkpoint on an authorized Colab account or a [GPUOps](https://github.com/OHHHHHHei/GPUOps) lab server.
 
 ColabManager is an independent, MIT-licensed project. It uses the [Google Colab CLI](https://github.com/googlecolab/google-colab-cli) Python package. Each account has its own system keyring entry. Commands select an alias explicitly and leave the global `colab` login alone.
 
@@ -48,9 +48,26 @@ colabmgr history --json
 
 The example counts to 16, writes a checkpoint and a result, then releases its runtime. Find downloaded files at the `artifacts` path returned by `job`. Use a fresh `--run-id` for an intentional repeat. A queued response means the local monitor has been launched. See `job` for the actual allocation and execution status.
 
+## Agent-assisted budget handoff
+
+For a project with three authorized, funded accounts, run the [PyTorch CPU example](examples/linear.py) from a Codex conversation. Replace the aliases with your own. This creates a real runtime.
+
+```sh
+colabmgr submit examples/linear.json --account research --alternates second third --notify --json
+```
+
+At the project's budget threshold the trainer saves, the monitor retrieves the checkpoint and releases the VM, and Codex receives a queued notice. A short run with ample budget will simply finish. To try a cooperative pause yourself, run `colabmgr pause linear-demo --json` while training.
+
+```sh
+colabmgr plan linear-demo --json
+colabmgr resume linear-demo --account second --json
+```
+
+Choose a `ready` alias from the plan. The same run ID keeps the script, inputs, session history and progress. If every authorized account is short of the experiment budget and the plan offers a configured `lab_host`, use `colabmgr resume linear-demo --lab --json` instead. See [handoff and recovery](docs/experiments.md#agent-handoff) for details.
+
 ## How unattended runs work
 
-One local monitor per active experiment tracks a remote execution receipt and periodically copies completed checkpoints. The trainer responds to a save request at a safe step. After it exits and the required artifacts are copied, the monitor releases its own runtime. With a configured lab target, it transfers the saved checkpoint, script and declared inputs over SSH and submits a standard GPUOps job.
+One local monitor per active experiment tracks a remote execution receipt and periodically copies completed checkpoints. The trainer responds to a save request at a safe step. After it exits and the required artifacts are copied, the monitor releases its own runtime. Without `--alternates`, a configured lab target still receives a paused job directly through SSH and GPUOps.
 
 Keep the controller online. Sleep interrupts monitoring, transfers and handoff. Colab can reclaim runtimes. Use [the trainer contract](docs/experiments.md) for checkpoint support, cost controls, recovery and a complete handoff example. The optional [Codex skill](skills/colab-manager/SKILL.md) can be installed by copying its directory into `~/.codex/skills/`.
 

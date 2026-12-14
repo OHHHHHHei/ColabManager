@@ -2,7 +2,7 @@
 
 [English](README.md) · [实验接入指南](docs/experiments.md) · [Agent 操作说明](skills/colab-manager/SKILL.md)
 
-在一个终端里管理自己的多个 Google Colab 账号，查看余额、消耗速率、可申请的 GPU 和当前实例。训练接近预算上限时，程序可请求保存断点，释放专属实例，再通过 [GPUOps](https://github.com/OHHHHHHei/GPUOps) 排队到指定实验室服务器续跑。
+在一个终端里管理自己的多个 Google Colab 账号，查看余额、消耗速率、可申请的 GPU 和当前实例。训练接近项目预算线时，监控器请求保存断点并通知 Agent，由 Agent 选择已授权的 Colab 账号或 [GPUOps](https://github.com/OHHHHHHei/GPUOps) 实验室服务器续跑。
 
 ## 安装与授权
 
@@ -20,6 +20,27 @@ colabmgr status --json
 
 每个账号独立保存凭证，访问令牌会自动刷新。授权失效时使用 `colabmgr account login research`，忘记本地登录使用 `colabmgr account remove research`。原有官方 CLI 登录、本地实验历史和 Google 端授权不会被移除。
 
+## 让 Agent 接手续训
+
+在 Codex 会话里用自己的账号别名提交[小型 PyTorch 训练](examples/linear.py)。示例会创建真实的 CPU 实例，可能消耗计算额度。
+
+```sh
+colabmgr submit examples/linear.json --account research --alternates second third --notify --json
+```
+
+监控器根据账号消耗速度、预留额度 `reserve_cu` 和保存时间 `save_minutes` 决定何时请求保存。训练脚本保存状态并退出后，监控器取回断点、释放实例，再通过 `codex queue` 把消息送回提交时的会话。消息入队后，Agent 在该会话可处理消息时接手。也可以省略 `--notify`，由其他 Agent 直接调用 CLI。
+
+短任务在预算充足时会直接完成。想试一次主动暂停，可以在训练期间运行 `colabmgr pause linear-demo --json`。等 `job` 显示 `paused` 后，先查看计划。以下假设 `second` 的状态为 `ready`。
+
+```sh
+colabmgr plan linear-demo --json
+colabmgr resume linear-demo --account second --json
+```
+
+程序复用同一个实验编号、提交时的脚本和输入文件，上传断点并传入 `--resume`。可在 `job` 的 `run.previous` 查看各段进度。仅当各账号的项目预算都不足且计划返回 `lab_host` 时，Agent 才用 `colabmgr resume linear-demo --lab --json` 交给实验室。使用时须事先在清单中[配置实验室目标](examples/lab.json)。
+
+账号忙、授权失效、GPU 资格未知和查询失败都有单独的原因。服务拒绝分配或强制中断时，工具会保留已取回的断点，停止跨号调度。详见[交接规则](docs/experiments.md#agent-handoff)。
+
 ## 常用命令
 
 | 命令 | 用途 |
@@ -31,7 +52,7 @@ colabmgr status --json
 | `colabmgr submit examples/cpu.json --account research --json` | 在专属 CPU 实例运行 16 步计数示例，可能消耗额度 |
 | `colabmgr job counter-demo --json` | 查看执行状态、进度、断点和本地结果目录 |
 | `colabmgr logs counter-demo --json` | 读取当前执行阶段的日志，追加 `--colab` 可查看原 Colab 日志 |
-| `colabmgr pause counter-demo --json` | 请求支持断点的训练脚本保存并退出，已配置实验室时触发续跑 |
+| `colabmgr pause counter-demo --json` | 请求保存并退出。未指定候选账号且配置了实验室时直接交接给 GPUOps |
 | `colabmgr history --json` | 列出本地实验及 GPUOps 续跑编号 |
 | `colabmgr watch counter-demo --json` | 本地监控中断后前台接续监控 |
 

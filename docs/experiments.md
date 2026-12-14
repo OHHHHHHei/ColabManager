@@ -14,6 +14,7 @@ Start with [cpu.json](../examples/cpu.json) and [counter.py](../examples/counter
 | `inputs` | Extra files to copy beside the script. List only files needed for this experiment. |
 | `outputs` | Files to download before releasing a successfully completed runtime. |
 | `checkpoint` | Optional single checkpoint file, copied periodically and after completion. |
+| `resume_flag` | Option added before the checkpoint name on a resumed Colab session. Defaults to `--resume`. Set to `null` for a trainer that reads `COLABMGR_CHECKPOINT` on startup. |
 | `reserve_cu` | Account balance to retain. Defaults to 0. The controller checks this before allocation. |
 | `save_minutes` | Time to allow for saving and transfer. Defaults to 15 minutes. |
 | `max_minutes` | Optional elapsed time at which the remote supervisor signals the trainer to save. |
@@ -48,6 +49,19 @@ The remote supervisor can issue the same request at `max_minutes`. Both threshol
 
 A Colab runtime may disappear before the next save. Choose a checkpoint cadence that limits lost work. The pinned CLI transfers files through the [Jupyter Contents client](https://github.com/googlecolab/google-colab-cli/blob/v0.8.1/src/colab_cli/contents.py) and buffers whole files. Measure RAM and transfer time before using multi-gigabyte checkpoints.
 
+## Agent handoff
+
+Pass the project's other authorized account aliases with `submit --account alpha --alternates beta gamma`. A checkpoint is required. The optional `--notify` binds the current Codex conversation at submission. It requires `CODEX_THREAD_ID` and the `codex` CLI on the controller. Other agents can call the JSON commands directly.
+
+1. At the local budget threshold, the monitor requests a cooperative save. The trainer must exit with code 75. The monitor retrieves the checkpoint and confirms release of the source runtime before reporting `paused`. This also works when the agent is busy. For a deliberate pause, use `colabmgr pause ID --json`.
+2. Read `colabmgr job ID --json` and check the account and phase in the notice. Ignore stale notices. `colabmgr plan ID --json` queries the unused aliases without allocating. A candidate needs more than `minimum_balance_cu = reserve_cu + previous_cu_per_hour × save_minutes / 60`, no active assignment and eligibility for the requested hardware. The previous account's aggregate burn rate is an estimate. The largest ready balance wins, with command-line order breaking ties.
+3. Choose a ready alias with `colabmgr resume ID --account beta --json`. The controller rechecks eligibility, starts a new runtime and uploads the original script, declared inputs and saved checkpoint. The same monitor code supervises the new session. Check `logs` for the trainer's restored step. The [PyTorch example](../examples/linear.py) loads model and Adam state. The experiment ID stays fixed. Earlier sessions appear in `run.previous`, with each log tail stored beside the run record as `session-ALIAS.log`.
+4. When all prior sessions paused for budget and all remaining candidates are below the project threshold, the plan offers `lab_host` if configured. Use `colabmgr resume ID --lab --foreground --json` to wait for GPUOps acceptance. A busy, inaccessible or ineligible account does not count as a low balance. With no suitable destination, keep the checkpoint and resolve the reported reason.
+
+Each account is used at most once per experiment. Plan a handoff only while the source still has a positive balance. Runtime loss, a trainer timer, depleted credit and Google service restrictions do not authorize retries through another alias. Follow [Colab's resource rules](https://research.google.com/colaboratory/faq.html).
+
+The monitor uses the same `codex queue` transport as GPUOps. The private thread ID stays on the controller. A `queued` notification means the CLI accepted the message. Desktop processes it when the original conversation is loaded and idle. If delivery fails, `job` and `history` retain the pause and delivery state. For `failed`, run `watch ID` to retry delivery. For `unknown` or `pending`, inspect the original chat first. The checkpoint remains available without chat delivery.
+
 ## GPUOps handoff
 
 1. Install [GPUOps](https://github.com/OHHHHHHei/GPUOps) on the same controller, configure an SSH alias with noninteractive access and register the server. Check `gpuops server list --json` and `gpuops status --json`.
@@ -55,7 +69,7 @@ A Colab runtime may disappear before the next save. Choose a checkpoint cadence 
 3. Select `lab.gpu_count` (default 1), `lab.memory_mib` (per GPU) and `lab.exclusive` (default true). Shared jobs require a positive memory budget. The sample is a CPU counter. For real training request the expected peak memory. The sample's short timer deliberately triggers a handoff.
 4. Run `colabmgr submit lab.json --account research --json`. Check `colabmgr job counter-resume --json` until the top-level status is terminal.
 
-After confirmed pause and checkpoint transfer to the controller, ColabManager releases the Colab instance. It stages the script, inputs and checkpoint in `<lab.directory>/<id>` using SSH and SCP. Use a fresh ID for each experiment. GPUOps receives a `gpuops/v1` manifest with a stable run ID ending in `.lab1`. GPUOps schedules the job, manages logs and selects physical GPUs. Lab outputs remain in the remote working directory. No Google login or SSH private key is copied to the VM.
+Without alternates, a configured lab handoff starts automatically after a confirmed pause, checkpoint transfer and release. With alternates, the agent requests the lab through `resume --lab`. Both use SSH and SCP to stage the script, inputs and checkpoint in `<lab.directory>/<id>`. Use a fresh ID for each experiment. GPUOps receives a `gpuops/v1` manifest with a stable run ID ending in `.lab1`. GPUOps schedules the job, manages logs and selects physical GPUs. Lab outputs remain in the remote working directory. No Google login or SSH private key is copied to the VM.
 
 `run.phase = lab_submitted` records acceptance by the GPUOps queue. The top-level `status` of `job` reflects the live GPUOps job. Use `logs ID --colab` to read the original counter or `logs ID` to read the lab execution. Use the GPUOps follow-up interface with the returned server and lab run ID for chat notifications.
 
@@ -69,7 +83,8 @@ Each run has one detached local monitor. With `submit --foreground`, the submitt
 | `allocation_unknown` | Inspect the account's assignments before creating another run. The tool cannot claim an allocation whose endpoint was never recorded. |
 | `running`, `saving` | Look at progress and the receipt. A lost connection alone never starts another copy or releases a VM. |
 | `syncing`, `releasing` | Check `run.error`. Missing required outputs or interrupted transfers can leave an instance allocated and consuming units. Resolve the problem or inspect the runtime manually. |
-| `lost` | The recorded endpoint disappeared. If a checkpoint and lab destination were already available the monitor can hand off the saved step. |
+| `paused` | Use `plan` for an authorized budget handoff. Otherwise inspect the checkpoint and the pause reason. |
+| `lost` | The recorded endpoint disappeared. Without alternates the monitor can hand off a saved step to a configured lab. |
 | `lab_pending`, `lab_unknown` | After bounded retries, correct SSH or GPUOps problems and run `watch` again. Uncertain submissions use `gpuops reconcile` with the original ID. |
 | `blocked` | Check budget, hardware eligibility or the GPUOps rejection. No automatic switch to a different account or server occurs. |
 
