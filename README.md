@@ -63,7 +63,13 @@ colabmgr plan linear-demo --json
 colabmgr resume linear-demo --account second --json
 ```
 
-Choose a `ready` alias from the plan. The same run ID keeps the script, inputs, session history and progress. If every authorized account is short of the experiment budget and the plan offers a configured `lab_host`, use `colabmgr resume linear-demo --lab --json` instead. See [handoff and recovery](docs/experiments.md#agent-handoff) for details.
+Choose a `ready` alias from the plan. The same run ID keeps the script, inputs, session history and progress. If the plan offers a configured `lab_host`, use `colabmgr resume linear-demo --lab --json` for GPUOps. This can also recover a downloaded checkpoint when the source balance reached zero during a budget pause. See [handoff and recovery](docs/experiments.md#agent-handoff) for details.
+
+## Runtime protection
+
+Agents sharing a controller directory reserve one Colab run per account. Check `reserved_by` in `status` when another agent has claimed an alias. Existing external runtimes prevent allocation and are left alone.
+
+The monitor requests a save after 30 minutes without observable progress. The trainer has five minutes to stop before forced termination and release. Adjust `stall_minutes` and `grace_minutes` for slow or quiet work. After three unsuccessful final sync attempts, the monitor keeps downloaded artifacts, marks the run failed and releases the runtime. **Unsynced data can be lost.** See [runtime protection](docs/experiments.md#runtime-protection) before starting a long job.
 
 ## How unattended runs work
 

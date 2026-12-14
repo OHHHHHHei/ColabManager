@@ -18,6 +18,8 @@ Start with [cpu.json](../examples/cpu.json) and [counter.py](../examples/counter
 | `reserve_cu` | Account balance to retain. Defaults to 0. The controller checks this before allocation. |
 | `save_minutes` | Time to allow for saving and transfer. Defaults to 15 minutes. |
 | `max_minutes` | Optional elapsed time at which the remote supervisor signals the trainer to save. |
+| `stall_minutes` | Request a save after this many minutes without progress. Defaults to 30. Use `null` for jobs with long silent phases. |
+| `grace_minutes` | Grace period after a save request, including requests from the remote timer. Defaults to 5 minutes. |
 | `poll_seconds` | Monitor interval, 60 seconds by default and at least 5. |
 | `lab` | Optional GPUOps destination. A checkpoint is required. |
 
@@ -45,9 +47,21 @@ Report progress through stdout using the [GPUOps convention](https://github.com/
 
 For a positive account burn rate, the monitor estimates minutes to the reserve by dividing the spendable CU by CU per hour and multiplying by 60. When that falls to `save_minutes`, it uploads a stop request. A reserve already reached also triggers a request. Unknown consumption or a zero rate yields no depletion estimate.
 
-The remote supervisor can issue the same request at `max_minutes`. Both thresholds are cooperative. An unmodified trainer may ignore them. Allow for the polling interval, delays in usage reporting and the duration of a training step. Simultaneous account activity changes the aggregate rate.
+The remote supervisor can issue the same request at `max_minutes`. Allow for the polling interval, delays in usage reporting and the duration of a training step. Simultaneous account activity changes the aggregate rate.
 
 A Colab runtime may disappear before the next save. Choose a checkpoint cadence that limits lost work. The pinned CLI transfers files through the [Jupyter Contents client](https://github.com/googlecolab/google-colab-cli/blob/v0.8.1/src/colab_cli/contents.py) and buffers whole files. Measure RAM and transfer time before using multi-gigabyte checkpoints.
+
+## Runtime protection
+
+From version 0.3, the defaults also apply to older manifests. On a shared controller, submission and resume reserve the alias while publishing the queued record. The reservation lasts through runtime release. `status` reports the owning experiment under `reserved_by`. Reattach to an interrupted monitor with `watch ID`. Separate computers or different `COLABMANAGER_HOME` directories do not share reservations. The runtime preflight also checks Google's active assignment count.
+
+The monitor counts a phase change or a higher cumulative step as progress. A new heartbeat with the same step does not reset the clock. For trainers without structured progress, changed nonempty output or an updated checkpoint counts. A silent but healthy step can exceed the default threshold. Set `stall_minutes` above your longest expected gap or disable it with `null`. The budget trigger, manual pause and `max_minutes` still work.
+
+When a stall triggers a save, the controller records `progress_stalled`. A cooperative trainer leaves a paused checkpoint for inspection. A stalled job never transfers automatically. If the trainer ignores a stop request, the remote supervisor terminates its child after `grace_minutes`. The controller can also release the owned VM if the deadline passes with no exit receipt. The result is `failed` with `stop_timeout`. Deadlines survive monitor reattachment. The controller checks them at polling time, so API delays and file transfers can extend actual runtime.
+
+After process exit, the controller makes up to three final sync attempts. Missing required outputs after success, a missing checkpoint after a pause or a persistent transfer error cause failure and release. Downloaded files remain under `artifacts`. Files still on the VM can be lost. A release request is retried until the assignment disappears. When the controller is offline, the local monitor cannot release the VM, even if the remote timer has stopped the trainer.
+
+Use `--notify` on any Codex submission for an early warning on stalled progress, repeated monitoring errors or an unconfirmed release. The first warning per session is recorded in `warning` and delivery in `warning_notification`. The final pause or failure notice has its own `notification` field. Check `job ID` before acting on either notice.
 
 ## Agent handoff
 
@@ -58,7 +72,7 @@ Pass the project's other authorized account aliases with `submit --account alpha
 3. Choose a ready alias with `colabmgr resume ID --account beta --json`. The controller rechecks eligibility, starts a new runtime and uploads the original script, declared inputs and saved checkpoint. The same monitor code supervises the new session. Check `logs` for the trainer's restored step. The [PyTorch example](../examples/linear.py) loads model and Adam state. The experiment ID stays fixed. Earlier sessions appear in `run.previous`, with each log tail stored beside the run record as `session-ALIAS.log`.
 4. When all prior sessions paused for budget and all remaining candidates are below the project threshold, the plan offers `lab_host` if configured. Use `colabmgr resume ID --lab --foreground --json` to wait for GPUOps acceptance. A busy, inaccessible or ineligible account does not count as a low balance. With no suitable destination, keep the checkpoint and resolve the reported reason.
 
-Each account is used at most once per experiment. Plan a handoff only while the source still has a positive balance. Runtime loss, a trainer timer, depleted credit and Google service restrictions do not authorize retries through another alias. Follow [Colab's resource rules](https://research.google.com/colaboratory/faq.html).
+Each account is used at most once per experiment. If the source reaches zero during a budget pause and the VM has been released or confirmed lost, a locally saved checkpoint can go directly to the configured lab. This path makes no Colab requests. No other alias is offered. Runtime loss, a trainer timer, depleted credit and Google service restrictions do not authorize retries through another alias. Follow [Colab's resource rules](https://research.google.com/colaboratory/faq.html).
 
 The monitor uses the same `codex queue` transport as GPUOps. The private thread ID stays on the controller. A `queued` notification means the CLI accepted the message. Desktop processes it when the original conversation is loaded and idle. If delivery fails, `job` and `history` retain the pause and delivery state. For `failed`, run `watch ID` to retry delivery. For `unknown` or `pending`, inspect the original chat first. The checkpoint remains available without chat delivery.
 
@@ -82,9 +96,10 @@ Each run has one detached local monitor. With `submit --foreground`, the submitt
 | `queued` | Check `run.error` for a login or connectivity problem. Resume with `watch` after correcting it. |
 | `allocation_unknown` | Inspect the account's assignments before creating another run. The tool cannot claim an allocation whose endpoint was never recorded. |
 | `running`, `saving` | Look at progress and the receipt. A lost connection alone never starts another copy or releases a VM. |
-| `syncing`, `releasing` | Check `run.error`. Missing required outputs or interrupted transfers can leave an instance allocated and consuming units. Resolve the problem or inspect the runtime manually. |
+| `syncing`, `releasing` | Check `run.error` and `sync_attempts`. Keep the monitor online for cleanup. Until release is confirmed the instance can consume units. |
+| `failed` | Read the error and check `released`, logs and saved artifacts. A trainer exit code of 0 can still accompany `output_missing`. |
 | `paused` | Use `plan` for an authorized budget handoff. Otherwise inspect the checkpoint and the pause reason. |
-| `lost` | The recorded endpoint disappeared. Without alternates the monitor can hand off a saved step to a configured lab. |
+| `lost` | The recorded endpoint disappeared. Without alternates the monitor can hand off a saved step to a configured lab. With alternates, check `plan` for a lab-only recovery after confirmed depletion during a budget pause. |
 | `lab_pending`, `lab_unknown` | After bounded retries, correct SSH or GPUOps problems and run `watch` again. Uncertain submissions use `gpuops reconcile` with the original ID. |
 | `blocked` | Check budget, hardware eligibility or the GPUOps rejection. No automatic switch to a different account or server occurs. |
 

@@ -37,9 +37,24 @@ colabmgr plan linear-demo --json
 colabmgr resume linear-demo --account second --json
 ```
 
-程序复用同一个实验编号、提交时的脚本和输入文件，上传断点并传入 `--resume`。可在 `job` 的 `run.previous` 查看各段进度。仅当各账号的项目预算都不足且计划返回 `lab_host` 时，Agent 才用 `colabmgr resume linear-demo --lab --json` 交给实验室。使用时须事先在清单中[配置实验室目标](examples/lab.json)。
+程序复用同一个实验编号、提交时的脚本和输入文件，上传断点并传入 `--resume`。可在 `job` 的 `run.previous` 查看各段进度。各账号的项目预算都不足时，可以用 `colabmgr resume linear-demo --lab --json` 交给实验室。使用时须事先在清单中[配置实验室目标](examples/lab.json)，并确认计划返回了 `lab_host`。
+
+如果在预算保存期间原账号余额已经归零，且旧实例确认释放或消失、本机有已取回的断点，计划只提供配置好的实验室目标。此时无需再次访问 Google。
 
 账号忙、授权失效、GPU 资格未知和查询失败都有单独的原因。服务拒绝分配或强制中断时，工具会保留已取回的断点，停止跨号调度。详见[交接规则](docs/experiments.md#agent-handoff)。
+
+## 异常保护与多 Agent 调度
+
+同一台控制机上共享数据目录的 Agent 可以并行使用不同账号。提交和续训都会先预留目标账号。遇到 `account_busy` 时，可通过 `status` 的 `reserved_by` 查看对应实验。Google 已报告有其他实例的账号也会跳过，外部实例保持原样。
+
+| 触发条件 | 默认处理 |
+|---|---|
+| 30 分钟没有训练进展 | 告警并请求保存。优先看 `GPUOPS_PROGRESS` 步数和阶段，未上报时看日志或断点更新。长时间静默任务可调大 `stall_minutes` 或设为 `null` |
+| 发出停止请求后 5 分钟仍未退出 | 终止受管训练并回收专属实例。可用 `grace_minutes` 调整宽限期 |
+| 退出后缺少必要产物或同步持续失败 | 最多尝试同步 3 次，保留已取回的文件，标记失败并释放实例。未取回的远端文件可能丢失 |
+| 实例释放未确认 | 记录告警，继续检查和重试。只有确认实例消失才标记 `released` |
+
+新版本的默认值也适用于未填写这些字段的清单。长步骤或大断点训练请提前调整。单账号任务也可以加 `--notify`，让 Codex 在异常时收到预警和最终结果。控制机需要保持在线才能执行轮询、文件同步和释放。
 
 ## 常用命令
 

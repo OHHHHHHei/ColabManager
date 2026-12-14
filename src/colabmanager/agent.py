@@ -4,7 +4,7 @@ import os
 import shutil
 import subprocess
 
-from .jobs import Run
+from .jobs import Notification, Run
 from .local import Problem
 
 
@@ -13,6 +13,38 @@ def current_thread() -> str:
     if not thread or not shutil.which("codex"):
         raise Problem("unbound_agent", "Use --notify in a Codex thread with codex on PATH.")
     return thread
+
+
+def _send(run: Run, message: str) -> Notification:
+    try:
+        thread = (run.folder / "codex-thread").read_text()
+        process = subprocess.run(
+            ["codex", "queue", "--thread", thread, "--message", message],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=30,
+        )
+    except OSError:
+        return "failed"
+    except subprocess.TimeoutExpired:
+        return "unknown"
+    return "queued" if process.returncode == 0 else "failed"
+
+
+def warn(run: Run, reason: str) -> None:
+    """Record the first incident immediately, independently of the final notice."""
+    if run.warning:
+        return
+    run.warning = reason
+    run.save()
+    if (run.folder / "codex-thread").exists():
+        run.warning_notification = _send(
+            run,
+            f"[ColabManager] {run.spec.id} on {run.account} reported {reason}. "
+            f"Check colabmgr job {run.spec.id} --json and the latest logs. "
+            "The monitor is still active. Do not start a duplicate run.",
+        )
+        run.save()
 
 
 def notify(run: Run) -> None:
@@ -28,9 +60,9 @@ def notify(run: Run) -> None:
         f"({run.error or run.pause_reason or run.exit_code}). Check colabmgr job {name} --json. "
         "Ignore this event if the account or phase has changed. "
     )
-    if run.phase == "paused" and run.pause_reason == "budget" and run.alternates:
+    if run.phase in {"paused", "lost"} and run.pause_reason == "budget" and run.alternates:
         message += (
-            f"Checkpoint saved and VM released. Read colabmgr plan {name} --json. "
+            f"Check checkpoint availability with colabmgr plan {name} --json. "
             "Use the colab-manager skill and the existing experiment authorization. "
             "Continue on a ready account or use the configured lab if the plan offers it. "
             "Do not switch accounts on a service restriction."
@@ -38,17 +70,5 @@ def notify(run: Run) -> None:
 
     run.notification = "pending"
     run.save()
-    try:
-        process = subprocess.run(
-            ["codex", "queue", "--thread", route.read_text(), "--message", message],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            timeout=30,
-        )
-    except OSError:
-        run.notification = "failed"
-    except subprocess.TimeoutExpired:
-        run.notification = "unknown"
-    else:
-        run.notification = "queued" if process.returncode == 0 else "failed"
+    run.notification = _send(run, message)
     run.save()

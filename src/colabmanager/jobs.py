@@ -1,6 +1,9 @@
 """Experiment inputs and durable controller records."""
 
+import fcntl
 import shutil
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Annotated, Literal, Self
 
@@ -54,6 +57,8 @@ class Experiment(BaseModel):
     reserve_cu: float = Field(default=0, ge=0)
     save_minutes: float = Field(default=15, ge=0)
     max_minutes: float | None = Field(default=None, gt=0)
+    stall_minutes: float | None = Field(default=30, gt=0)
+    grace_minutes: float = Field(default=5, gt=0)
     poll_seconds: int = Field(default=60, ge=5)
 
     @property
@@ -149,8 +154,14 @@ class Run(BaseModel):
     account: str
     alternates: list[str] = []
     previous: list[SessionSummary] = []
-    pause_reason: Literal["budget", "requested", "trainer"] | None = None
+    pause_reason: Literal["budget", "requested", "trainer", "stalled", "timer"] | None = None
     notification: Notification | None = None
+    warning: str | None = None
+    warning_notification: Notification | None = None
+    last_activity: float | None = None
+    stop_requested_at: float | None = None
+    sync_attempts: int = 0
+    failure: str | None = None
     phase: Phase = "queued"
     endpoint: str | None = None
     created_at: str = Field(default_factory=timestamp)
@@ -202,23 +213,44 @@ class Run(BaseModel):
         if len({alias, *choices}) != 1 + len(choices):
             raise Problem("duplicate_account", "List each account only once.")
         run = cls(spec=spec, account=identifier(alias), alternates=choices)
-        try:
-            run.folder.mkdir(parents=True)
-        except FileExistsError as exc:
-            raise Problem(
-                "run_exists", f"Inspect the existing run with colabmgr job {spec.id}."
-            ) from exc
-        run.artifacts.mkdir()
-        if thread:
-            # Keep the chat address out of the job JSON and remote input bundle.
-            (run.folder / "codex-thread").write_text(thread)
-        files = run.folder / "inputs"
-        files.mkdir()
-        for name in spec.uploads:
-            shutil.copyfile(manifest.parent / name, files / name)
-        run.save()
+        with reserve_account(run.account):
+            try:
+                run.folder.mkdir(parents=True)
+            except FileExistsError as exc:
+                raise Problem(
+                    "run_exists", f"Inspect the existing run with colabmgr job {spec.id}."
+                ) from exc
+            run.artifacts.mkdir()
+            if thread:
+                # Keep the chat address out of the job JSON and remote input bundle.
+                (run.folder / "codex-thread").write_text(thread)
+            files = run.folder / "inputs"
+            files.mkdir()
+            for name in spec.uploads:
+                shutil.copyfile(manifest.parent / name, files / name)
+            run.save()
         return run
 
 
 def runs() -> list[Run]:
     return [Run.load(p.parent.name) for p in sorted((root() / "runs").glob("*/run.json"))]
+
+
+def reservations(records: list[Run]) -> dict[str, str]:
+    """The existing run record reserves an alias until its Colab work ends."""
+    return {r.account: r.spec.id for r in records if not r.released and r.phase not in TERMINAL}
+
+
+@contextmanager
+def reserve_account(alias: str) -> Iterator[None]:
+    """Serialize checking and publishing the queued record across local agents."""
+    locks = root() / "locks"
+    locks.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with (locks / f"{identifier(alias)}.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        owner = reservations(runs()).get(alias)
+        if owner:
+            raise Problem(
+                "account_busy", f"{alias} is reserved by {owner}. Inspect colabmgr job {owner}."
+            )
+        yield
