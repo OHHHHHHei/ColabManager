@@ -12,12 +12,13 @@ from contextlib import contextmanager
 from importlib.resources import files
 from typing import Any
 
-from . import agent, gpuops, handoff
+from . import agent, gpuops, guard, handoff
 from .colab import Colab, Instance
 from .jobs import TERMINAL, Experiment, Run, run_dir
 from .local import Problem, problem
-from .progress import progress
-from .remote import RECEIPT, STOP
+from .remote import RECEIPT
+
+SYNC_ATTEMPTS = 3
 
 
 def payload(spec: Experiment, *, resume: bool = False) -> str:
@@ -26,7 +27,10 @@ def payload(spec: Experiment, *, resume: bool = False) -> str:
     args = [spec.script, *spec.args]
     if resume and spec.resume_flag and spec.checkpoint:
         args.extend([spec.resume_flag, spec.checkpoint])
-    return source + f"\nsupervise('/content', {args!r}, {spec.checkpoint!r}, {spec.max_minutes!r})"
+    return source + (
+        f"\nsupervise('/content', {args!r}, {spec.checkpoint!r}, "
+        f"{spec.max_minutes!r}, {spec.grace_minutes!r})"
+    )
 
 
 def launch(vm: Instance, run: Run) -> Future[None]:
@@ -54,6 +58,8 @@ def start(run: Run, api: Colab) -> Future[None] | None:
             reason = handoff.availability(spec, usage, run.previous[-1].usage.cu_per_hour)
         elif usage.balance_cu <= spec.reserve_cu:
             reason = "reserve_reached"
+        elif usage.assignments:
+            reason = "account_busy"
         elif spec.hardware in (usage.ineligible_gpus or []):
             reason = "hardware_ineligible"
         else:
@@ -87,23 +93,19 @@ def start(run: Run, api: Colab) -> Future[None] | None:
         run.save()
         return None
     run.phase = "running"
+    run.last_activity = time.time()
     run.save()
     return launch(vm, run)
 
 
-def request_save(run: Run, vm: Instance) -> None:
-    marker = run.folder / STOP
-    marker.touch()
-    vm.upload(marker, STOP)
-    run.pause_reason = "budget" if run.save_in_minutes == 0 else "requested"
-    run.phase = "saving"
-    run.save()
-
-
 def collect(run: Run, vm: Instance, receipt: dict[str, Any]) -> None:
     """A receipt records process exit, while IDLE or a closed socket does not."""
-    (run.folder / "tail.log").write_text(receipt["log"])
-    run.progress = progress(receipt["log"])
+    guard.observe(run, receipt)
+    if receipt["stop_requested"] and not run.pause_reason:
+        run.pause_reason = "timer"
+        run.phase = "saving"
+    if receipt.get("forced"):
+        run.failure = "stop_timeout"
     run.exit_code = receipt["exit_code"]
     if run.exit_code is not None:
         run.phase = "syncing"
@@ -117,18 +119,19 @@ def collect(run: Run, vm: Instance, receipt: dict[str, Any]) -> None:
         run.save()
 
     if run.exit_code is None:
-        if receipt["stop_requested"]:
-            run.phase = "saving"
         return
 
-    if run.exit_code == 75 and run.checkpoint_version is None:
-        raise Problem("checkpoint_missing", "Trainer paused without publishing a checkpoint.")
+    missing = []
     for name in run.spec.outputs:
         try:
             vm.download(name, run.artifacts / name)
         except FileNotFoundError:
             if run.exit_code == 0:
-                raise Problem("output_missing", f"Expected output {name} is missing.") from None
+                missing.append(name)
+    if run.exit_code == 75 and run.checkpoint_version is None:
+        raise Problem("checkpoint_missing", "Trainer paused without publishing a checkpoint.")
+    if missing:
+        raise Problem("output_missing", f"Missing outputs: {', '.join(missing)}.")
     run.phase = "releasing"
     run.save()
 
@@ -136,7 +139,9 @@ def collect(run: Run, vm: Instance, receipt: dict[str, Any]) -> None:
 def released(run: Run, *, lost: bool = False) -> None:
     run.released = True
     run.save_in_minutes = None
-    if lost:
+    if run.failure:
+        run.phase, run.error = "failed", run.failure
+    elif lost:
         run.phase, run.error = "lost", "instance_lost"
     elif run.exit_code == 0:
         run.phase = "succeeded"
@@ -150,12 +155,47 @@ def released(run: Run, *, lost: bool = False) -> None:
     if (
         run.phase in {"paused", "lost"}
         and not run.alternates
+        and run.pause_reason != "stalled"
         and run.spec.lab
         and run.checkpoint_version is not None
         and run.exit_code in (75, None)
     ):
         run.phase = "lab_pending"
     run.save()
+
+
+def poll_trainer(run: Run, vm: Instance, execution: Future[None] | None) -> None:
+    receipt = run.folder / "receipt.json"
+    # Once exit is known, retry just the artifacts against that final receipt.
+    if run.phase != "syncing":
+        try:
+            vm.download(RECEIPT, receipt)
+        except FileNotFoundError:
+            run.error = "receipt_pending"
+            if execution and execution.done() and execution.exception():
+                run.error = "execution_uncertain"
+            return
+    collect(run, vm, json.loads(receipt.read_text()))
+
+
+def supervise_trainer(run: Run, vm: Instance, execution: Future[None] | None) -> None:
+    """Keep save deadlines active even when receipt or checkpoint downloads fail."""
+    try:
+        poll_trainer(run, vm, execution)
+    except Exception as exc:
+        if run.phase != "syncing":
+            guard.check(run, vm)
+            if run.phase != "releasing":
+                raise
+            return
+        run.sync_attempts += 1
+        if run.sync_attempts < SYNC_ATTEMPTS:
+            run.save()
+            raise
+        run.failure = run.failure or problem(exc).code
+        run.phase = "releasing"
+    else:
+        guard.check(run, vm)
 
 
 def tick(run: Run, api: Colab, execution: Future[None] | None) -> None:
@@ -168,32 +208,15 @@ def tick(run: Run, api: Colab, execution: Future[None] | None) -> None:
         return
     if run.phase != "releasing":
         run.error = None
-        if run.phase == "running":
-            try:
-                run.usage = api.usage()
-                run.save_in_minutes = run.spec.save_in(run.usage)
-            except Exception as exc:
-                run.usage = None
-                run.save_in_minutes = None
-                run.error = problem(exc).code
-            if run.save_in_minutes == 0 or (run.folder / STOP).exists():
-                request_save(run, vm)
-        receipt = run.folder / "receipt.json"
-        try:
-            vm.download(RECEIPT, receipt)
-        except FileNotFoundError:
-            # Startup and a lost execution channel both require fresh evidence.
-            run.error = "receipt_pending"
-            if execution and execution.done() and execution.exception():
-                run.error = "execution_uncertain"
-            run.save()
-            return
-        collect(run, vm, json.loads(receipt.read_text()))
+        guard.sample_budget(run, api)
+        supervise_trainer(run, vm, execution)
         run.save()
     if run.phase == "releasing":
         api.release(run.endpoint)
         if run.endpoint not in api.instances():
             released(run)
+        else:
+            agent.warn(run, "release_pending")
 
 
 def finish_handoff(run: Run) -> None:
@@ -236,6 +259,7 @@ def monitor(run: Run) -> Run:
         run.save()
     execution = None
     api = None
+    consecutive_errors = 0
     while run.phase not in TERMINAL:
         if run.phase in {"lab_pending", "lab_unknown"}:
             finish_handoff(run)
@@ -250,11 +274,15 @@ def monitor(run: Run) -> Run:
                 if execution:
                     time.sleep(2)
             tick(run, api, execution)
+            consecutive_errors = 0
         except Exception as exc:
             run.error = problem(exc).code
             run.save()
             if run.phase == "queued":
                 return run
+            consecutive_errors += 1
+            if run.phase == "releasing" or consecutive_errors >= 2:
+                agent.warn(run, run.error)
             api = None
         if run.phase not in TERMINAL and run.phase != "lab_pending":
             time.sleep(run.spec.poll_seconds)

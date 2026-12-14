@@ -1,6 +1,7 @@
 import json
 import sys
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
@@ -105,3 +106,27 @@ def test_agent_workflow(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureF
     assert command(monkeypatch, capsys, *resume)["account"] == "beta"
     assert command(monkeypatch, capsys, *resume)["error"] == "not_ready"
     assert started == [run.spec.id, run.spec.id]
+
+
+def test_zero_balance_can_reach_gpuops_without_colab_access(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
+) -> None:
+    run = Run.prepare(EXAMPLES / "lab.json", "alpha", alternates=["beta", "gamma"])
+    run.usage = Usage(balance_cu=0, cu_per_hour=1, assignments=1)
+    run.pause_reason, run.exit_code, run.checkpoint_version = "budget", 75, 5
+    (run.artifacts / "checkpoint.json").write_text('{"step":5}')
+    cli.engine.released(run)
+    client = Mock()
+    submit = Mock(side_effect=[{"valid": True}, {"submission_state": "accepted"}])
+    transfer = Mock()
+    monkeypatch.setattr(cli.engine, "Colab", client)
+    monkeypatch.setattr(cli.handoff, "Colab", client)
+    monkeypatch.setattr(cli.gpuops, "invoke", submit)
+    monkeypatch.setattr(cli.gpuops, "transfer", transfer)
+    plan = command(monkeypatch, capsys, "plan", run.spec.id)
+    assert plan["lab_host"] == "gpu-server" and not plan["candidates"]
+    result = command(monkeypatch, capsys, "resume", run.spec.id, "--lab", "--foreground")
+    assert result["status"] == "lab_submitted"
+    client.assert_not_called()
+    assert transfer.call_args.args[1]["command"][-2:] == ["--resume", "checkpoint.json"]
+    assert submit.call_args.args[-1] == f"{run.spec.id}.lab1"

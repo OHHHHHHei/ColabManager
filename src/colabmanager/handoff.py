@@ -6,7 +6,7 @@ from contextlib import closing
 from pydantic import BaseModel
 
 from .colab import Colab, Usage
-from .jobs import Experiment, Run, SessionSummary
+from .jobs import Experiment, Run, SessionSummary, reservations, reserve_account, runs
 from .local import Problem, problem
 from .remote import STOP
 
@@ -15,6 +15,7 @@ class Candidate(BaseModel):
     account: str
     reason: str
     balance_cu: float | None = None
+    reserved_by: str | None = None
 
 
 class Plan(BaseModel):
@@ -54,8 +55,15 @@ def inspect(alias: str, spec: Experiment, rate: float) -> Candidate:
 
 
 def plan(run: Run) -> Plan:
-    """Only a voluntary, funded pause can continue on another authorized account."""
-    if run.phase != "paused" or not run.released or not run.alternates:
+    """A depleted source can only hand off a saved budget pause to the lab."""
+    depleted = run.usage is not None and run.usage.balance_cu <= 0
+    lost_on_budget = (
+        run.phase == "lost"
+        and run.exit_code in (None, 75)
+        and run.pause_reason == "budget"
+        and depleted
+    )
+    if not run.released or not run.alternates or (run.phase != "paused" and not lost_on_budget):
         raise Problem("not_ready", "Expected a released pause with configured alternates.")
     checkpoint = run.spec.checkpoint
     if (
@@ -64,21 +72,32 @@ def plan(run: Run) -> Plan:
         or not (run.artifacts / checkpoint).is_file()
     ):
         raise Problem("checkpoint_missing", "No downloaded checkpoint to resume.")
-    if (
-        not run.usage
-        or run.usage.balance_cu <= 0
-        or run.pause_reason not in {"budget", "requested"}
-    ):
+    if not run.usage or run.pause_reason not in {"budget", "requested"}:
         raise Problem("not_transferable", "Check the pause reason and source account budget.")
+
+    rate = run.usage.cu_per_hour
+    minimum = run.spec.minimum_balance(rate)
+    if depleted:
+        if run.spec.lab and run.pause_reason == "budget":
+            return Plan(candidates=[], minimum_balance_cu=minimum, lab_host=run.spec.lab.host)
+        raise Problem(
+            "not_transferable", "A depleted source requires a configured budget handoff to a lab."
+        )
 
     used = {session.account for session in run.previous}
     used.add(run.account)
     remaining = [name for name in run.alternates if name not in used]
-    rate = run.usage.cu_per_hour
-    with ThreadPoolExecutor(max_workers=6) as pool:
-        rows = list(pool.map(lambda name: inspect(name, run.spec, rate), remaining))
+    owners = reservations(runs())
 
-    result = Plan(candidates=rows, minimum_balance_cu=run.spec.minimum_balance(rate))
+    def candidate(alias: str) -> Candidate:
+        if alias in owners:
+            return Candidate(account=alias, reason="busy", reserved_by=owners[alias])
+        return inspect(alias, run.spec, rate)
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        rows = list(pool.map(candidate, remaining))
+
+    result = Plan(candidates=rows, minimum_balance_cu=minimum)
     ready = [row for row in rows if row.reason == "ready"]
     if ready:
         result.recommended_account = max(ready, key=lambda row: row.balance_cu or 0).account
@@ -99,11 +118,18 @@ def prepare(run: Run, account: str | None) -> Run:
         if not options.lab_host:
             raise Problem("lab_unavailable", "Check the current plan before using the lab.")
         run.phase = "lab_pending"
+        run.error = None
+        run.notification = None
         run.save()
         return run
     if not any(row.account == account and row.reason == "ready" for row in options.candidates):
         raise Problem("account_unavailable", "Choose a ready account from the current plan.")
 
+    with reserve_account(account):
+        return _resume_colab(run, account)
+
+
+def _resume_colab(run: Run, account: str) -> Run:
     assert run.usage and run.pause_reason
     session = SessionSummary(
         account=run.account,

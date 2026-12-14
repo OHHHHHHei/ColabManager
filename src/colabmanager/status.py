@@ -6,7 +6,7 @@ from typing import Any
 from . import gpuops
 from .accounts import aliases
 from .colab import Colab
-from .jobs import TERMINAL, runs
+from .jobs import TERMINAL, reservations, runs
 from .local import problem, timestamp
 
 
@@ -49,7 +49,9 @@ def overview(args: Any) -> dict[str, Any]:
     with ThreadPoolExecutor(max_workers=6) as workers:
         rows = list(workers.map(snapshot, selected))
     active = [run for run in runs() if run.account in selected and run.phase not in TERMINAL]
+    owners = reservations(active)
     for row in rows:
+        row["reserved_by"] = owners.get(row["account"])
         owned = {
             run.endpoint: run.spec.id
             for run in active
@@ -67,6 +69,7 @@ def overview(args: Any) -> dict[str, Any]:
                 "phase": run.phase,
                 "progress": run.progress,
                 "error": run.error,
+                "warning": run.warning,
                 "updated_at": run.updated_at,
                 "save_in_minutes": run.save_in_minutes,
             }

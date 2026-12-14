@@ -97,9 +97,35 @@ def test_busy_unknown_or_ineligible_is_not_low_budget(paused: Run, balances: dic
     assert options.lab_host is None and options.recommended_account is None
 
 
+def test_depleted_source_only_allows_lab(paused: Run, monkeypatch: pytest.MonkeyPatch) -> None:
+    lookup = Mock()
+    monkeypatch.setattr(handoff, "inspect", lookup)
+    paused.usage = budget(0)
+    plan = handoff.plan(paused)
+    assert plan.lab_host == "node" and plan.recommended_account is None
+    assert plan.candidates == []
+    with pytest.raises(Problem, match="ready account"):
+        handoff.prepare(paused, "beta")
+    assert handoff.prepare(paused, None).phase == "lab_pending"
+    lookup.assert_not_called()
+
+
+def test_lab_only_after_depletion_and_confirmed_loss(paused: Run) -> None:
+    paused.usage, paused.exit_code = budget(0), None
+    engine.released(paused, lost=True)
+    assert handoff.plan(paused).lab_host == "node"
+    (paused.artifacts / "checkpoint.json").unlink()
+    with pytest.raises(Problem, match="downloaded checkpoint"):
+        handoff.prepare(paused, None)
+
+
 def test_no_account_handoff_after_a_limit_or_lost_instance(paused: Run) -> None:
     paused.usage = budget(0)
-    with pytest.raises(Problem, match="source account"):
+    paused.pause_reason = "requested"
+    with pytest.raises(Problem, match="depleted"):
+        handoff.plan(paused)
+    paused.pause_reason, paused.spec.lab = "budget", None
+    with pytest.raises(Problem, match="depleted"):
         handoff.plan(paused)
     paused.usage = budget(3)
     paused.pause_reason = "trainer"
@@ -139,6 +165,16 @@ def test_invalid_or_stale_decisions_cannot_start_work(paused: Run, balances: dic
     handoff.prepare(paused, "beta")
     with pytest.raises(Problem, match="released pause"):
         handoff.prepare(Run.load(paused.spec.id), "gamma")
+
+
+def test_plan_skips_locally_reserved_target(paused: Run, balances: dict) -> None:
+    Run.prepare(EXAMPLES / "cpu.json", "gamma", "another")
+    plan = handoff.plan(paused)
+    assert plan.recommended_account == "beta"
+    assert plan.candidates[1].reserved_by == "another"
+    with pytest.raises(Problem, match="ready account"):
+        handoff.prepare(paused, "gamma")
+    assert Run.load(paused.spec.id).phase == "paused"
 
 
 def test_lost_file_stops_handoff_before_lookup(paused: Run) -> None:

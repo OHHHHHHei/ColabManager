@@ -60,6 +60,8 @@ def run_command(args: argparse.Namespace) -> dict[str, object]:
                     "phase": r.phase,
                     "created_at": r.created_at,
                     "error": r.error,
+                    "warning": r.warning,
+                    "warning_notification": r.warning_notification,
                     "notification": r.notification,
                     "pause_reason": r.pause_reason,
                     "lab_run_id": r.lab_run_id,

@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "colabmanager"
-version = "0.2.0"
+version = "0.3.0"
 description = "Account-isolated Google Colab experiments, budget monitoring and GPUOps handoff"
 readme = "README.md"
 requires-python = ">=3.12"

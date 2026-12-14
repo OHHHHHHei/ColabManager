@@ -17,6 +17,7 @@ def supervise(
     argv: list[str],
     checkpoint: str | None,
     max_minutes: float | None,
+    grace_minutes: float = 5,
 ) -> None:
     """Publish bounded observations even when the controller's socket disconnects."""
     work = Path(directory)
@@ -30,6 +31,8 @@ def supervise(
     path = work / checkpoint if checkpoint else None
     initial = path.stat().st_mtime_ns if path and path.is_file() else None
     start = time.monotonic()
+    stop_at = None
+    forced = False
     with log.open("wb") as stream:
         process = subprocess.Popen(
             [sys.executable, "-u", *argv],
@@ -41,8 +44,20 @@ def supervise(
         )
     while True:
         code = process.poll()
-        if code is None and max_minutes and time.monotonic() - start >= max_minutes * 60:
-            stop.touch(exist_ok=True)
+        now = time.monotonic()
+        if code is None and stop_at is None:
+            if max_minutes and now - start >= max_minutes * 60:
+                stop.touch(exist_ok=True)
+            if stop.exists():
+                stop_at = now
+        if code is None and stop_at is not None and now - stop_at >= grace_minutes * 60:
+            forced = True
+            process.terminate()
+            try:
+                code = process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                code = process.wait()
         with log.open("rb") as output:
             output.seek(max(0, log.stat().st_size - 65536))
             tail = output.read().decode("utf-8", errors="replace")
@@ -54,6 +69,7 @@ def supervise(
         data = {
             "exit_code": code,
             "stop_requested": stop.exists(),
+            "forced": forced,
             "checkpoint_version": saved,
             "log": tail,
             "timestamp": time.time(),
