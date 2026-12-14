@@ -1,0 +1,46 @@
+# ColabManager
+
+[English](README.md) · [实验接入指南](docs/experiments.md) · [Agent 操作说明](skills/colab-manager/SKILL.md)
+
+在一个终端里管理自己的多个 Google Colab 账号，查看余额、消耗速率、可申请的 GPU 和当前实例。训练接近预算上限时，程序可请求保存断点，释放专属实例，再通过 [GPUOps](https://github.com/OHHHHHHei/GPUOps) 排队到指定实验室服务器续跑。
+
+## 安装与授权
+
+支持 macOS 和 Linux，需要 Python 3.12 及以上版本、[uv](https://docs.astral.sh/uv/) 和可用的系统钥匙串。Linux 控制机需要先配置好 Secret Service。
+
+```sh
+git clone https://github.com/OHHHHHHei/ColabManager.git
+cd ColabManager
+uv tool install --python 3.12 .
+colabmgr account add research
+colabmgr status --json
+```
+
+在浏览器选择正确的账号，把 Google 显示的授权码粘到本地终端。输入时字符不可见。请勿把授权码发给 Agent。一个账号登记一个别名，多个账号可用 `colabmgr account add lab-a lab-b` 逐一授权。
+
+每个账号独立保存凭证，访问令牌会自动刷新。授权失效时使用 `colabmgr account login research`，忘记本地登录使用 `colabmgr account remove research`。原有官方 CLI 登录、本地实验历史和 Google 端授权不会被移除。
+
+## 常用命令
+
+| 命令 | 用途 |
+|---|---|
+| `colabmgr account list --json` | 查看已登记别名 |
+| `colabmgr status --json` | 并行查询所有账号，不创建实例 |
+| `colabmgr status --with-lab --json` | 同时查看 GPUOps 注册的服务器及队列 |
+| `colabmgr validate examples/cpu.json --json` | 离线检查清单和输入文件 |
+| `colabmgr submit examples/cpu.json --account research --json` | 在专属 CPU 实例运行 16 步计数示例，可能消耗额度 |
+| `colabmgr job counter-demo --json` | 查看执行状态、进度、断点和本地结果目录 |
+| `colabmgr logs counter-demo --json` | 读取当前执行阶段的日志，追加 `--colab` 可查看原 Colab 日志 |
+| `colabmgr pause counter-demo --json` | 请求支持断点的训练脚本保存并退出，已配置实验室时触发续跑 |
+| `colabmgr history --json` | 列出本地实验及 GPUOps 续跑编号 |
+| `colabmgr watch counter-demo --json` | 本地监控中断后前台接续监控 |
+
+`submit` 默认后台运行，返回 `queued` 表示本地监控已启动。重复实验时用 `--run-id` 指定新编号。用量按账号汇总，可申请型号取决于账号资格，实际分配取决于实时供应。余额预计时长不能保证实例存活。
+
+## 接入自己的训练
+
+把清单和训练脚本放在同一目录。可参考 [CPU 示例](examples/cpu.json)、[支持断点的训练入口](examples/counter.py) 和 [续跑示例](examples/lab.json)。续跑示例需要填写实际的 GPUOps 主机 ID、工作目录和资源需求。GPUOps 根据已有的 SSH 配置和队列策略选择物理 GPU。
+
+训练脚本应定期把完整状态保存到 `COLABMGR_CHECKPOINT` 指向的文件。发现 `COLABMGR_STOP` 指向的文件后，在安全的训练步骤保存并以退出码 75 结束。服务器端默认用 `--resume` 恢复。预算设置依赖训练脚本配合，无法保证费用硬上限。
+
+控制机休眠会暂停本地轮询、文件同步和迁移。大文件通过官方 CLI 的整文件接口传输，请先测量耗时和内存。仅管理自己通过本工具创建的专属实例。请遵守 [Colab 使用限制](https://research.google.com/colaboratory/faq.html)，不要通过账号轮换规避限额。
