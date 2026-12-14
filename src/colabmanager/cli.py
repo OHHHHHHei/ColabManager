@@ -7,7 +7,7 @@ import sys
 from importlib.metadata import version
 from pathlib import Path
 
-from . import accounts, engine, gpuops, status
+from . import accounts, agent, engine, gpuops, handoff, status
 from .jobs import TERMINAL, Experiment, Run, runs
 from .local import Problem, problem
 from .remote import STOP
@@ -32,6 +32,19 @@ def account_command(args: argparse.Namespace) -> dict[str, object]:
     return {"ok": True, "accounts": args.aliases}
 
 
+def submit(args: argparse.Namespace) -> Run:
+    for alias in [args.account, *args.alternates]:
+        if not accounts.profile(alias).exists():
+            raise Problem("unknown_account", f"Register {alias} before starting this experiment.")
+    return Run.prepare(
+        args.manifest.resolve(),
+        args.account,
+        args.run_id,
+        alternates=args.alternates,
+        thread=agent.current_thread() if args.notify else None,
+    )
+
+
 def run_command(args: argparse.Namespace) -> dict[str, object]:
     if args.command == "validate":
         spec = Experiment.read(args.manifest)
@@ -47,19 +60,37 @@ def run_command(args: argparse.Namespace) -> dict[str, object]:
                     "phase": r.phase,
                     "created_at": r.created_at,
                     "error": r.error,
+                    "notification": r.notification,
+                    "pause_reason": r.pause_reason,
                     "lab_run_id": r.lab_run_id,
                 }
                 for r in recent
-                if not args.account or r.account == args.account
+                if not args.account
+                or r.account == args.account
+                or any(s.account == args.account for s in r.previous)
             ],
         }
-    if args.command == "submit":
-        if not accounts.profile(args.account).exists():
-            raise Problem("unknown_account", "Register the selected account first.")
-        run = Run.prepare(args.manifest.resolve(), args.account, args.run_id)
+    if args.command == "plan":
+        run = Run.load(args.id)
+        options = handoff.plan(run)
+        return {
+            "ok": True,
+            "id": run.spec.id,
+            "account": run.account,
+            "reason": run.pause_reason,
+            "progress": run.progress,
+            "checkpoint": str(run.artifacts / str(run.spec.checkpoint)),
+            **options.model_dump(),
+        }
+    if args.command in {"submit", "resume"}:
+        if args.command == "submit":
+            run = submit(args)
+        else:
+            with engine.locked_run(args.id) as paused:
+                run = handoff.prepare(paused, args.account)
         if not args.foreground:
             engine.spawn_monitor(run.spec.id)
-            return {"ok": True, "id": run.spec.id, "phase": "queued"}
+            return {"ok": True, "id": run.spec.id, "phase": run.phase, "account": run.account}
         run = engine.watch(run.spec.id)
     elif args.command == "watch":
         run = engine.watch(args.id)
@@ -126,6 +157,8 @@ def parser() -> argparse.ArgumentParser:
         "history": "List local runs, newest first",
         "logs": "Read bounded output for the current execution",
         "pause": "Request a cooperative save and exit",
+        "plan": "Inspect authorized destinations for a saved pause without allocating",
+        "resume": "Resume a released checkpoint on a chosen account or the fallback lab",
     }.items():
         cmd = commands.add_parser(name, help=help_text)
         cmd.add_argument("--json", action="store_true")
@@ -137,7 +170,24 @@ def parser() -> argparse.ArgumentParser:
             cmd.add_argument("id")
         if name == "submit":
             cmd.add_argument("--account", required=True)
+            cmd.add_argument(
+                "--alternates",
+                nargs="+",
+                default=[],
+                metavar="ALIAS",
+                help="Authorize agent handoff to these accounts before the lab",
+            )
+            cmd.add_argument(
+                "--notify",
+                action="store_true",
+                help="Queue pause and error notices in the submitting Codex thread",
+            )
             cmd.add_argument("--run-id", help="Override the experiment ID for a new run")
+        if name == "resume":
+            target = cmd.add_mutually_exclusive_group(required=True)
+            target.add_argument("--account", help="A ready alias reported by plan")
+            target.add_argument("--lab", action="store_true", help="Use the planned GPUOps host")
+        if name in {"submit", "resume"}:
             cmd.add_argument("--foreground", action="store_true")
         if name == "logs":
             cmd.add_argument("--colab", action="store_true", help="Read the original Colab log")

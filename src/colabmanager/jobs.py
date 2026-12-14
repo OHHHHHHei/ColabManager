@@ -49,6 +49,7 @@ class Experiment(BaseModel):
     inputs: list[Filename] = []
     outputs: list[Filename] = []
     checkpoint: Filename | None = None
+    resume_flag: str | None = "--resume"
     lab: Lab | None = None
     reserve_cu: float = Field(default=0, ge=0)
     save_minutes: float = Field(default=15, ge=0)
@@ -75,6 +76,10 @@ class Experiment(BaseModel):
             return 0.0
         remaining = usage.minutes(self.reserve_cu)
         return None if remaining is None else max(0.0, remaining - self.save_minutes)
+
+    def minimum_balance(self, rate: float) -> float:
+        """A new session needs more than the reserve and one save window."""
+        return self.reserve_cu + rate * self.save_minutes / 60
 
     @classmethod
     def read(cls, manifest: Path) -> Self:
@@ -123,11 +128,29 @@ TERMINAL = {
 }
 
 
+Notification = Literal["pending", "queued", "failed", "unknown"]
+
+
+class SessionSummary(BaseModel):
+    """Evidence from a released Colab session under the same experiment ID."""
+
+    account: str
+    ended_at: str
+    usage: Usage
+    progress: dict[str, object] | None
+    reason: str
+    notification: Notification | None = None
+
+
 class Run(BaseModel):
     """Persist an endpoint, never the session object containing its proxy token."""
 
     spec: Experiment
     account: str
+    alternates: list[str] = []
+    previous: list[SessionSummary] = []
+    pause_reason: Literal["budget", "requested", "trainer"] | None = None
+    notification: Notification | None = None
     phase: Phase = "queued"
     endpoint: str | None = None
     created_at: str = Field(default_factory=timestamp)
@@ -161,11 +184,24 @@ class Run(BaseModel):
         return cls.model_validate_json(path.read_text())
 
     @classmethod
-    def prepare(cls, manifest: Path, alias: str, run_id: str | None = None) -> Self:
+    def prepare(
+        cls,
+        manifest: Path,
+        alias: str,
+        run_id: str | None = None,
+        *,
+        alternates: list[str] | None = None,
+        thread: str | None = None,
+    ) -> Self:
         spec = Experiment.read(manifest)
         if run_id is not None:
             spec.id = identifier(run_id)
-        run = cls(spec=spec, account=identifier(alias))
+        choices = [identifier(name) for name in (alternates or [])]
+        if choices and not spec.checkpoint:
+            raise Problem("checkpoint_required", "Account handoff requires a checkpoint.")
+        if len({alias, *choices}) != 1 + len(choices):
+            raise Problem("duplicate_account", "List each account only once.")
+        run = cls(spec=spec, account=identifier(alias), alternates=choices)
         try:
             run.folder.mkdir(parents=True)
         except FileExistsError as exc:
@@ -173,6 +209,9 @@ class Run(BaseModel):
                 "run_exists", f"Inspect the existing run with colabmgr job {spec.id}."
             ) from exc
         run.artifacts.mkdir()
+        if thread:
+            # Keep the chat address out of the job JSON and remote input bundle.
+            (run.folder / "codex-thread").write_text(thread)
         files = run.folder / "inputs"
         files.mkdir()
         for name in spec.uploads:

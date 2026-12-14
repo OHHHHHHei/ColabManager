@@ -1,0 +1,9 @@
+{
+  "id": "linear-demo",
+  "hardware": "CPU",
+  "script": "linear.py",
+  "checkpoint": "linear.pt",
+  "outputs": ["result.json"],
+  "reserve_cu": 1,
+  "poll_seconds": 5
+}

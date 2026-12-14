@@ -6,11 +6,13 @@ import subprocess
 import sys
 import threading
 import time
+from collections.abc import Iterator
 from concurrent.futures import Future
+from contextlib import contextmanager
 from importlib.resources import files
 from typing import Any
 
-from . import gpuops
+from . import agent, gpuops, handoff
 from .colab import Colab, Instance
 from .jobs import TERMINAL, Experiment, Run, run_dir
 from .local import Problem, problem
@@ -18,20 +20,22 @@ from .progress import progress
 from .remote import RECEIPT, STOP
 
 
-def payload(spec: Experiment) -> str:
+def payload(spec: Experiment, *, resume: bool = False) -> str:
     """Execute the same standard-library wrapper that is exercised by local tests."""
     source = files("colabmanager").joinpath("remote.py").read_text()
     args = [spec.script, *spec.args]
+    if resume and spec.resume_flag and spec.checkpoint:
+        args.extend([spec.resume_flag, spec.checkpoint])
     return source + f"\nsupervise('/content', {args!r}, {spec.checkpoint!r}, {spec.max_minutes!r})"
 
 
-def launch(vm: Instance, spec: Experiment) -> Future[None]:
+def launch(vm: Instance, run: Run) -> Future[None]:
     """Keep the kernel busy with real work while the controller polls via Contents."""
     done: Future[None] = Future()
 
     def execute() -> None:
         try:
-            vm.execute(payload(spec))
+            vm.execute(payload(run.spec, resume=bool(run.previous)))
         except Exception as exc:
             done.set_exception(problem(exc))
         else:
@@ -46,15 +50,20 @@ def start(run: Run, api: Colab) -> Future[None] | None:
     if run.phase == "queued":
         usage = api.usage()
         run.usage = usage
-        if usage.balance_cu <= spec.reserve_cu:
-            run.phase, run.error = "blocked", "reserve_reached"
+        if run.previous:
+            reason = handoff.availability(spec, usage, run.previous[-1].usage.cu_per_hour)
+        elif usage.balance_cu <= spec.reserve_cu:
+            reason = "reserve_reached"
         elif spec.hardware in (usage.ineligible_gpus or []):
-            run.phase, run.error = "blocked", "hardware_ineligible"
+            reason = "hardware_ineligible"
         else:
-            run.phase = "allocating"
-        run.save()
-        if run.phase == "blocked":
+            reason = "ready"
+        if reason != "ready":
+            run.phase, run.error = "blocked", reason
+            run.save()
             return None
+        run.phase, run.error = "allocating", None
+        run.save()
         try:
             vm = api.allocate(spec.hardware)
         except Exception as exc:
@@ -70,6 +79,8 @@ def start(run: Run, api: Colab) -> Future[None] | None:
     try:
         for name in spec.uploads:
             vm.upload(run.folder / "inputs" / name, name)
+        if run.previous and spec.checkpoint:
+            vm.upload(run.artifacts / spec.checkpoint, spec.checkpoint)
     except Exception:
         # No training was submitted, so this newly allocated VM can be released.
         run.phase, run.error = "releasing", "upload_failed"
@@ -77,14 +88,16 @@ def start(run: Run, api: Colab) -> Future[None] | None:
         return None
     run.phase = "running"
     run.save()
-    return launch(vm, spec)
+    return launch(vm, run)
 
 
 def request_save(run: Run, vm: Instance) -> None:
     marker = run.folder / STOP
     marker.touch()
     vm.upload(marker, STOP)
+    run.pause_reason = "budget" if run.save_in_minutes == 0 else "requested"
     run.phase = "saving"
+    run.save()
 
 
 def collect(run: Run, vm: Instance, receipt: dict[str, Any]) -> None:
@@ -130,11 +143,13 @@ def released(run: Run, *, lost: bool = False) -> None:
         run.error = None
     elif run.exit_code == 75:
         run.phase = "paused"
+        run.pause_reason = run.pause_reason or "trainer"
         run.error = None
     else:
         run.phase = "failed"
     if (
         run.phase in {"paused", "lost"}
+        and not run.alternates
         and run.spec.lab
         and run.checkpoint_version is not None
         and run.exit_code in (75, None)
@@ -196,15 +211,23 @@ def finish_handoff(run: Run) -> None:
         time.sleep(run.spec.poll_seconds)
 
 
-def watch(run_id: str) -> Run:
-    """Reattach using the saved phase. Never resubmit code after a disconnect."""
-    run = Run.load(run_id)
-    with (run.folder / "monitor.lock").open("a") as lock:
+@contextmanager
+def locked_run(run_id: str) -> Iterator[Run]:
+    """Serialize monitor and agent decisions with the same per-experiment lock."""
+    with (Run.load(run_id).folder / "monitor.lock").open("a") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as exc:
             raise Problem("already_watching", "This run already has a monitor.") from exc
-        return monitor(Run.load(run_id))
+        yield Run.load(run_id)
+
+
+def watch(run_id: str) -> Run:
+    """Reattach using the saved phase. Never resubmit code after a disconnect."""
+    with locked_run(run_id) as run:
+        result = monitor(run)
+        agent.notify(result)
+        return result
 
 
 def monitor(run: Run) -> Run:
