@@ -2,6 +2,7 @@
 
 import time
 import uuid
+from threading import Event
 
 from .colab import Colab, Instance, retry_after
 from .jobs import WAITING, Phase, Run, reservations, runs
@@ -27,17 +28,17 @@ def finish(run: Run, phase: Phase, error: str | None = None) -> None:
     run.save()
 
 
-def stopped(run: Run) -> bool:
-    reason = stop_reason(run)
+def stopped(run: Run, stop: Event | None = None) -> bool:
+    reason = "cancelled" if stop and stop.is_set() else stop_reason(run)
     if not reason:
         return False
     finish(run, "cancelled" if reason == "cancelled" else "timed_out", reason)
     return True
 
 
-def wait_for_turn(run: Run) -> None:
+def wait_for_turn(run: Run, stop: Event | None = None) -> None:
     """Followers check local records only. Sleep in short slices for cancellation."""
-    while run.phase in WAITING and not stopped(run):
+    while run.phase in WAITING and not stopped(run, stop):
         now = time.time()
         remaining = (run.allocation.next_attempt_at or 0) - now
         if remaining <= 0:
@@ -49,7 +50,11 @@ def wait_for_turn(run: Run) -> None:
             remaining = 5
         if run.deadline is not None:
             remaining = min(remaining, run.deadline - now)
-        time.sleep(max(0, min(5, remaining)))
+        delay = max(0, min(5, remaining))
+        if stop:
+            stop.wait(delay)
+        else:
+            time.sleep(delay)
 
 
 def defer(run: Run, reason: str, minimum: float = 0) -> None:
@@ -81,7 +86,7 @@ def preflight_error(run: Run, exc: Exception) -> None:
         finish(run, "blocked", code)
 
 
-def _reconcile(run: Run, api: Colab, reason: str) -> Instance | None:
+def reconcile(run: Run, api: Colab, reason: str) -> Instance | None:
     """Claim only a response to this request, never an unrelated active runtime."""
     entry = run.allocation
     if entry.target and entry.request_id:
@@ -95,11 +100,11 @@ def _reconcile(run: Run, api: Colab, reason: str) -> Instance | None:
     return None
 
 
-def acquire(run: Run, api: Colab) -> Instance | None:
+def acquire(run: Run, api: Colab, stop: Event | None = None) -> Instance | None:
     """Try each eligible model in order. Rate limits apply to the entire account."""
     entry = run.allocation
     if run.phase == "allocating":
-        vm = _reconcile(run, api, "interrupted_allocation")
+        vm = reconcile(run, api, "interrupted_allocation")
         if not vm and run.phase == "allocating":
             defer(run, "interrupted_allocation")
         return vm
@@ -110,7 +115,7 @@ def acquire(run: Run, api: Colab) -> Instance | None:
     if reason == "busy":
         # A VM can appear during backoff after a timed-out creation request.
         if entry.reason in UNCERTAIN:
-            vm = _reconcile(run, api, entry.reason)
+            vm = reconcile(run, api, entry.reason)
             if vm or run.phase == "allocation_unknown":
                 return vm
         defer(run, "account_busy")
@@ -120,7 +125,7 @@ def acquire(run: Run, api: Colab) -> Instance | None:
         return None
 
     for target in run.spec.eligible_targets(usage):
-        if stopped(run):
+        if stopped(run, stop):
             return None
         if entry.target != target or not entry.request_id:
             entry.target, entry.request_id = target, str(uuid.uuid4())
@@ -133,7 +138,7 @@ def acquire(run: Run, api: Colab) -> Instance | None:
         except Exception as exc:
             reason = problem(exc).code
             if reason in UNCERTAIN:
-                vm = _reconcile(run, api, reason)
+                vm = reconcile(run, api, reason)
                 if vm or run.phase == "allocation_unknown":
                     return vm
             elif reason not in {"capacity_unavailable", "http_429"}:

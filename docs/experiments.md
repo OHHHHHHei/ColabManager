@@ -41,6 +41,21 @@ Use `colabmgr cancel ID --json` before training starts. A live monitor acknowled
 
 With `--notify`, a GPU launch has its own `run.allocation.notification`. Timeout and failure notices go to the original conversation, where the agent can consider an authorized lab job. A timeout alone never submits work to GPUOps.
 
+## Parallel requests
+
+```sh
+colabmgr submit train.json --race alpha beta gamma --gpu A100 --wait 2h --json
+colabmgr job ID --json
+```
+
+`--race` replaces `--account` for a single submission. Choose two or more distinct, funded aliases authorized for the experiment. The monitor enters each account's local queue under the same run ID and deadline. Free accounts can apply immediately in parallel. Busy accounts keep their existing order. With `--wait 0`, busy accounts skip this round. Each account follows its own eligibility, CU reserve, retry delay and service restrictions. Never use multiple accounts to bypass [Colab limits](https://research.google.com/colaboratory/faq.html).
+
+Only the first matching assignment receives the training files and executes code. With `--gpu G4,A100`, each account tries G4 first, and the first acceptable assignment across accounts wins. Use a single model if it is required. The monitor stops pending waits and retries as soon as it picks a winner. An allocation already sent to Colab may still succeed and incur a charge. The monitor releases those extra endpoints and checks that they disappear.
+
+Read `queue.winner` (initially null) and `queue.requests` in `job ID`. Each entry shows its last GPU, attempts, phase, next attempt and release status. A cancelled request with `released: true` received a VM and released it. Before selection, `cancel ID` withdraws the entire group. After an interrupted monitor, use `watch ID` to reconcile outstanding requests and finish cleanup. An `allocation_unknown` entry needs inspection even if training succeeded on another account. Unrelated instances are left alone.
+
+The initial race needs no checkpoint. For a later budget handoff, explicitly list allowed destinations with `--alternates` and configure a checkpoint. The handoff plan skips the winning account. A resume uses the selected destination only.
+
 ## Saving and resuming
 
 In the training loop, periodically save all state needed to resume, including the step, model, optimizer, scheduler and any required random or sampler state. Write to a temporary file in the same directory and rename it into place once complete. The [counter example](../examples/counter.py) implements this with a single integer.

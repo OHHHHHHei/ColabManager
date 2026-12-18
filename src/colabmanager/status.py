@@ -17,7 +17,7 @@ def queue_info(run: Run) -> dict[str, Any]:
     # Older records have no observed wait interval.
     known = "allocation" in run.model_fields_set
     elapsed = (entry.finished_at or time.time()) - entry.entered_at
-    return {
+    result: dict[str, Any] = {
         "targets": run.spec.targets,
         "target": entry.target if known else run.spec.hardware,
         "attempts": entry.attempts if known else None,
@@ -27,6 +27,23 @@ def queue_info(run: Run) -> dict[str, Any]:
         "deadline": run.deadline if known else None,
         "cancel_requested": (run.folder / CANCEL).exists(),
     }
+    if run.race_accounts:
+        winner = run.account if run.endpoint else None
+        result["winner"] = winner
+        result["requests"] = {
+            request.account: {
+                "phase": "winner" if request.account == winner else request.phase,
+                "target": request.allocation.target,
+                "attempts": request.allocation.attempts,
+                "reason": request.error or request.allocation.reason,
+                "warning": request.warning,
+                "next_attempt_at": request.allocation.next_attempt_at,
+                "released": request.released,
+            }
+            for request in run.queue_entries()
+        }
+        result["attempts"] = sum(r["attempts"] for r in result["requests"].values())
+    return result
 
 
 def queue(account: str | None) -> dict[str, Any]:
@@ -86,13 +103,21 @@ def overview(args: Any) -> dict[str, Any]:
     selected = [args.account] if args.account else aliases()
     with ThreadPoolExecutor(max_workers=6) as workers:
         rows = list(workers.map(snapshot, selected))
-    active = [run for run in runs() if run.account in selected and run.phase not in TERMINAL]
-    owners = reservations(active)
+    records = runs()
+    entries = [entry for entry in active_queue(records) if entry.account in selected]
+    active_ids = {entry.spec.id for entry in entries}
+    active = [
+        run
+        for run in records
+        if run.spec.id in active_ids
+        or (run.phase not in TERMINAL and run.account in selected and not run.race_accounts)
+    ]
+    owners = reservations(records)
     for row in rows:
         row["reserved_by"] = owners.get(row["account"])
         owned = {
             run.endpoint: run.spec.id
-            for run in active
+            for run in entries
             if run.account == row["account"] and not run.released
         }
         for vm in row["instances"] or []:

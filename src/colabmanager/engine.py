@@ -7,12 +7,12 @@ import sys
 import threading
 import time
 from collections.abc import Iterator
-from concurrent.futures import Future
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
 from importlib.resources import files
 from typing import Any
 
-from . import agent, gpuops, guard, scheduler
+from . import agent, gpuops, guard, race, scheduler
 from .colab import Colab, Instance
 from .jobs import TERMINAL, WAITING, Experiment, Run, run_dir
 from .local import Problem, problem
@@ -49,11 +49,10 @@ def launch(vm: Instance, run: Run) -> Future[None]:
     return done
 
 
-def start(run: Run, api: Colab) -> Future[None] | None:
+def start(run: Run, api: Colab, vm: Instance | None = None) -> Future[None] | None:
     spec = run.spec
-    vm: Instance | None
     if run.phase == "staging":
-        vm = api.instances()[str(run.endpoint)]
+        vm = vm or api.instances()[str(run.endpoint)]
     else:
         vm = scheduler.acquire(run, api)
         if vm is None:
@@ -190,11 +189,12 @@ def supervise_trainer(run: Run, vm: Instance, execution: Future[None] | None) ->
         guard.check(run, vm)
 
 
-def tick(run: Run, api: Colab, execution: Future[None] | None) -> None:
+def tick(run: Run, api: Colab, execution: Future[None] | None, vm: Instance | None = None) -> None:
     """Observe ownership and collect results before releasing this one endpoint."""
     if not run.endpoint:
         raise Problem("missing_endpoint", "Cannot locate the assigned runtime.")
-    vm = api.instances().get(run.endpoint)
+    # A late assignment can be released directly from its creation response.
+    vm = vm or api.instances().get(run.endpoint)
     if not vm:
         released(run, lost=run.phase != "releasing")
         return
@@ -263,8 +263,17 @@ def cancel(run_id: str) -> Run:
 
 
 def monitor(run: Run) -> Run:
+    if not run.race_accounts or (not run.endpoint and run.phase in TERMINAL):
+        return _monitor(run)
+    with ThreadPoolExecutor(max_workers=len(run.race_accounts)) as pool:
+        winner = race.select(run, pool, Colab, _monitor)
+        if winner:
+            return _monitor(run, *winner)
+        return _monitor(run)
+
+
+def _monitor(run: Run, api: Colab | None = None, vm: Instance | None = None) -> Run:
     execution = None
-    api = None
     consecutive_errors = 0
     while run.phase not in TERMINAL:
         if run.phase in {"lab_pending", "lab_unknown"}:
@@ -278,14 +287,16 @@ def monitor(run: Run) -> Run:
             if api is None:
                 api = Colab(run.account)
             if run.phase in WAITING or run.phase in {"staging", "allocating"}:
-                execution = start(run, api)
+                execution = start(run, api, vm)
+                vm = None
                 if run.phase in TERMINAL:
                     return run
                 if run.phase in WAITING:
                     continue
                 if execution:
                     time.sleep(2)
-            tick(run, api, execution)
+            current, vm = vm, None
+            tick(run, api, execution, current)
             consecutive_errors = 0
         except Exception as exc:
             if run.phase in WAITING:

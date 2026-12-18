@@ -60,6 +60,16 @@ colabmgr queue --account research --json
 
 The [local queue](docs/experiments.md#gpu-queue) serves one job at a time per account. The wait limit defaults to six hours for GPUs and zero for CPU. Use `--wait 0` for a single round. A successful allocation starts training automatically. Use `colabmgr cancel ID --json` to withdraw a waiting request. Check `job ID` for confirmation, especially if an allocation was already in flight.
 
+## First available GPU across accounts
+
+For one experiment authorized on several funded accounts, submit once with the aliases you want to use.
+
+```sh
+colabmgr submit train.json --race research second third --gpu A100 --wait 2h --json
+```
+
+Each free, eligible account requests an A100 concurrently. The first matching assignment starts training. The monitor cancels the remaining waits and releases any other instances that arrive. Simultaneous assignments can briefly consume credits on multiple accounts. Inspect `queue.winner` and `queue.requests` with `colabmgr job ID --json`. See [parallel requests](docs/experiments.md#parallel-requests) for cancellation, recovery and budget handoff.
+
 ## Agent-assisted budget handoff
 
 For a project with three authorized, funded accounts, run the [PyTorch CPU example](examples/linear.py) from a Codex conversation. Replace the aliases with your own. This creates a real runtime.
