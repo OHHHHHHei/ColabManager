@@ -9,7 +9,7 @@ from importlib.metadata import version
 from pathlib import Path
 
 from . import accounts, agent, engine, gpuops, handoff, status
-from .jobs import TERMINAL, Experiment, Run, runs
+from .jobs import Experiment, Run, reservations, runs
 from .local import Problem, problem
 from .remote import STOP
 
@@ -27,7 +27,7 @@ def account_command(args: argparse.Namespace) -> dict[str, object]:
     if args.action == "list":
         return {"ok": True, "accounts": accounts.aliases()}
     if args.action == "remove":
-        if any(r.account == args.alias and r.phase not in TERMINAL for r in runs()):
+        if args.alias in reservations(runs()):
             raise Problem("active_runs", "Finish monitoring active runs before removing the login.")
         accounts.forget(args.alias)
         return {"ok": True, "removed": args.alias}
@@ -43,13 +43,17 @@ def account_command(args: argparse.Namespace) -> dict[str, object]:
 
 
 def submit(args: argparse.Namespace) -> Run:
-    for alias in [args.account, *args.alternates]:
+    if args.race and len(args.race) < 2:
+        raise Problem("invalid_race", "Use --race with at least two accounts.")
+    first, *others = args.race or [args.account]
+    for alias in [first, *others, *args.alternates]:
         if not accounts.profile(alias).exists():
             raise Problem("unknown_account", f"Register {alias} before starting this experiment.")
     return Run.prepare(
         args.manifest.resolve(),
-        args.account,
+        first,
         args.run_id,
+        race=others,
         alternates=args.alternates,
         thread=agent.current_thread() if args.notify else None,
         gpu=args.gpu,
@@ -86,6 +90,7 @@ def run_command(args: argparse.Namespace) -> dict[str, object]:
                 for r in recent
                 if not args.account
                 or r.account == args.account
+                or args.account in r.race_accounts
                 or any(s.account == args.account for s in r.previous)
             ],
         }
@@ -109,6 +114,13 @@ def run_command(args: argparse.Namespace) -> dict[str, object]:
                 run = handoff.prepare(paused, args.account)
         if not args.foreground:
             engine.spawn_monitor(run.spec.id)
+            if run.race_accounts:
+                return {
+                    "ok": True,
+                    "id": run.spec.id,
+                    "phase": run.phase,
+                    "accounts": run.race_accounts,
+                }
             return {"ok": True, "id": run.spec.id, "phase": run.phase, "account": run.account}
         run = engine.watch(run.spec.id)
     elif args.command == "watch":
@@ -195,7 +207,14 @@ def parser() -> argparse.ArgumentParser:
         else:
             cmd.add_argument("id")
         if name == "submit":
-            cmd.add_argument("--account", required=True)
+            accounts_group = cmd.add_mutually_exclusive_group(required=True)
+            accounts_group.add_argument("--account")
+            accounts_group.add_argument(
+                "--race",
+                nargs="+",
+                metavar="ALIAS",
+                help="Request GPUs concurrently and run once on the first successful account",
+            )
             cmd.add_argument(
                 "--alternates",
                 nargs="+",

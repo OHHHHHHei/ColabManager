@@ -36,6 +36,18 @@ GPU 默认最多等 6 小时，CPU 默认不等待。用 `--wait 0` 只试一轮
 
 临时缺卡后依次等待 2、5、10、15 分钟，之后每 15 分钟再试。服务端要求更长冷却时间时按其要求等待。权限或额度受限时停止。申请结果无法核实时保留 `allocation_unknown`，由 Agent 检查。启用 `--notify` 会在训练启动、等待超时或失败时通知原会话。详情见[队列说明](docs/experiments.md#gpu-queue)。
 
+## 多个账号同时申请，先拿到卡的开跑
+
+只提交一次，列出本次实验已获授权且有额度的账号。
+
+```sh
+colabmgr submit train.json --race research second third --gpu A100 --wait 2h --json
+```
+
+空闲且有资格的账号并行申请 A100。最先拿到目标卡的账号上传文件并启动训练。其他账号停止排队和重试。如果已提交的请求也拿到了卡，监控器会立即释放并核对结果。多台实例短暂并存时可能分别计费。
+
+用 `colabmgr job ID --json` 看 `queue.winner` 和 `queue.requests`，用 `colabmgr cancel ID --json` 一次取消整个实验的等待。`--wait 0` 只试一轮。已有实验保留原来的队列位置。详情见[并行申请](docs/experiments.md#parallel-requests)。
+
 ## 让 Agent 接手续训
 
 在 Codex 会话里用自己的账号别名提交[小型 PyTorch 训练](examples/linear.py)。示例会创建真实的 CPU 实例，可能消耗计算额度。

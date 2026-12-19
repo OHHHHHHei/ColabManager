@@ -1,6 +1,6 @@
 ---
 name: colab-manager
-description: Inspect Colab accounts, queue experiments for specific GPUs, and handle ColabManager launch, timeout and checkpoint notices in the original chat. Resume authorized work on a funded Colab account or the configured GPUOps lab.
+description: Inspect Colab accounts, queue a GPU job or request the first available GPU across authorized accounts, and handle launch, timeout and checkpoint notices. Resume authorized work on a funded Colab account or the configured GPUOps lab.
 ---
 
 # Colab experiments
@@ -25,6 +25,12 @@ Pass `--gpu G4` for a strict request. Use `--gpu G4,A100` only when both are acc
 Use `colabmgr queue --json` to see positions, attempts and the next retry time. The detached monitor retries and starts training. Do not submit another copy. To withdraw a waiting or allocating job, use `colabmgr cancel ID --json` and confirm the outcome with `job`. Reattach an interrupted monitor with `watch ID`.
 
 With `--notify`, check the run on launch or timeout. A launch notice may arrive after completion. For `timed_out`, report the last queue reason and consider authorized lab options. For `allocation_unknown`, inspect the original account's instances before acting. Neither outcome is a budget handoff.
+
+## First available GPU across accounts
+
+When the user wants the first available GPU across several authorized, funded accounts, submit **one** experiment with `colabmgr submit FILE --race ALIAS1 ALIAS2 ALIAS3 --gpu A100 --wait 2h --json`. Substitute the approved aliases, model and wait limit. Add `--notify` in Codex. Each eligible account enters its own queue concurrently. Never add accounts in response to a service restriction.
+
+Track the single ID with `job ID --json`. Use `queue.winner` to identify the training account. Check `queue.requests` for the other accounts. Already submitted requests can incur a brief charge before automatic release. For `allocation_unknown`, inspect that alias even if training succeeded. Reattach with `watch ID` after interruption. Use `cancel ID` to withdraw all pending requests together. Budget handoff destinations still require explicit `--alternates` and a checkpoint.
 
 ## Runtime protection
 

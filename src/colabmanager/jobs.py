@@ -4,7 +4,7 @@ import fcntl
 import shutil
 import time
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from typing import Annotated, Literal, Self
 
@@ -223,6 +223,7 @@ class Run(BaseModel):
 
     spec: Experiment
     account: str
+    race_accounts: list[str] = []
     alternates: list[str] = []
     previous: list[SessionSummary] = []
     pause_reason: Literal["budget", "requested", "trainer", "stalled", "timer"] | None = None
@@ -264,6 +265,16 @@ class Run(BaseModel):
         self.updated_at = timestamp()
         write_json(self.folder / "run.json", self.model_dump())
 
+    def queue_entries(self) -> Iterator["Run"]:
+        """After selection, the main record owns the winning account."""
+        if not self.race_accounts:
+            yield self
+        for alias in self.race_accounts:
+            if self.endpoint and self.account == alias:
+                yield self
+            else:
+                yield Contender.read(self, alias)
+
     @classmethod
     def load(cls, run_id: str) -> Self:
         path = run_dir(run_id) / "run.json"
@@ -278,6 +289,7 @@ class Run(BaseModel):
         alias: str,
         run_id: str | None = None,
         *,
+        race: list[str] | None = None,
         alternates: list[str] | None = None,
         thread: str | None = None,
         gpu: str | None = None,
@@ -289,11 +301,22 @@ class Run(BaseModel):
         choices = [identifier(name) for name in (alternates or [])]
         if choices and not spec.checkpoint:
             raise Problem("checkpoint_required", "Account handoff requires a checkpoint.")
-        if len({alias, *choices}) != 1 + len(choices):
+        entrants = [identifier(name) for name in [alias, *(race or [])]]
+        if len(set(entrants)) != len(entrants) or len(set(choices)) != len(choices):
             raise Problem("duplicate_account", "List each account only once.")
-        with reserve_account(alias, enqueue=bool(spec.wait_limit)) as owner:
-            run = cls(spec=spec, account=identifier(alias), alternates=choices)
-            if owner:
+        if not race and alias in choices:
+            raise Problem("duplicate_account", "List each account only once.")
+        with ExitStack() as locks:
+            # Publish all queue entries together, using the same locks as single submissions.
+            busy = {
+                name
+                for name in sorted(entrants)
+                if locks.enter_context(reserve_account(name, enqueue=bool(race or spec.wait_limit)))
+            }
+            run = cls(
+                spec=spec, account=alias, alternates=choices, race_accounts=entrants if race else []
+            )
+            if busy and not race:
                 run.phase = "waiting_account"
                 run.allocation.reason = "account_busy"
             try:
@@ -310,8 +333,32 @@ class Run(BaseModel):
             files.mkdir()
             for name in spec.uploads:
                 shutil.copyfile(manifest.parent / name, files / name)
+            for name in run.race_accounts:
+                contender = Contender(
+                    spec=spec, account=name, allocation=run.allocation.model_copy()
+                )
+                if name in busy:
+                    contender.allocation.reason = "account_busy"
+                    if spec.wait_limit:
+                        contender.phase = "waiting_account"
+                    else:
+                        contender.phase, contender.error = "blocked", "account_busy"
+                contender.save()
             run.save()
         return run
+
+
+class Contender(Run):
+    """An account's private queue entry. Only the parent run can launch the trainer."""
+
+    def save(self) -> None:
+        self.updated_at = timestamp()
+        write_json(self.folder / "requests" / f"{self.account}.json", self.model_dump())
+
+    @classmethod
+    def read(cls, run: Run, alias: str) -> Self:
+        path = run.folder / "requests" / f"{identifier(alias)}.json"
+        return cls.model_validate_json(path.read_text())
 
 
 def runs() -> list[Run]:
@@ -320,7 +367,12 @@ def runs() -> list[Run]:
 
 def active_queue(records: list[Run]) -> list[Run]:
     """Keep the current owner first and order followers by their own session's arrival."""
-    active = [r for r in records if not r.released and r.phase not in TERMINAL]
+    active = [
+        entry
+        for run in records
+        for entry in run.queue_entries()
+        if not entry.released and entry.phase not in TERMINAL
+    ]
     return sorted(
         active,
         key=lambda r: (r.account, r.phase == "waiting_account", r.allocation.entered_at, r.spec.id),

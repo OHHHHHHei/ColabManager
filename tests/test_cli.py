@@ -169,3 +169,27 @@ def test_gpu_queue_commands(monkeypatch: pytest.MonkeyPatch, capsys: pytest.Capt
     assert command(monkeypatch, capsys, "cancel", "first")["phase"] == "cancelled"
     assert command(monkeypatch, capsys, "queue")["jobs"][0]["id"] == "next"
     assert command(monkeypatch, capsys, "job", "next")["run"]["spec"]["wait_seconds"] == 1800
+
+
+def test_race_submits_one_job_and_protects_all_logins(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
+) -> None:
+    names = ["alpha", "beta", "gamma"]
+    for name in names:
+        profile = cli.accounts.profile(name)
+        profile.parent.mkdir(exist_ok=True)
+        profile.touch()
+    started = []
+    monkeypatch.setattr(cli.engine, "spawn_monitor", started.append)
+    args = ("submit", str(EXAMPLES / "cpu.json"), "--gpu", "T4", "--race")
+    assert command(monkeypatch, capsys, *args, "alpha")["error"] == "invalid_race"
+    assert command(monkeypatch, capsys, *args, "alpha", "alpha")["error"] == "duplicate_account"
+    assert command(monkeypatch, capsys, *args, "alpha", "missing")["error"] == "unknown_account"
+
+    result = command(monkeypatch, capsys, *args, *names)
+    assert result["accounts"] == names and started == [result["id"]]
+    info = command(monkeypatch, capsys, "job", result["id"])["queue"]
+    assert not info["winner"] and list(info["requests"]) == names
+    assert command(monkeypatch, capsys, "account", "remove", "beta")["error"] == "active_runs"
+    assert command(monkeypatch, capsys, "cancel", result["id"])["phase"] == "cancelled"
+    assert not command(monkeypatch, capsys, "queue")["jobs"]
