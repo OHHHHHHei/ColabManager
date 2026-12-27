@@ -16,17 +16,23 @@ def main() -> int:
     print(f"Starting from step {count}", flush=True)
     checkpoint = Path(os.getenv("COLABMGR_CHECKPOINT", "checkpoint.json"))
     start = time.monotonic()
-    while count < args.steps:
-        time.sleep(1)
-        count += 1
+
+    def report(phase: str) -> None:
         record = {
-            "phase": "training",
+            "phase": phase,
             "current": count,
             "total": args.steps,
             "elapsed_seconds": time.monotonic() - start,
             "timestamp": time.time(),
         }
         print("GPUOPS_PROGRESS", json.dumps(record), flush=True)
+
+    if args.resume:
+        report("restore")
+    while count < args.steps:
+        time.sleep(1)
+        count += 1
+        report("training")
         temp = checkpoint.with_suffix(".tmp")
         temp.write_text(json.dumps({"step": count}))
         temp.replace(checkpoint)

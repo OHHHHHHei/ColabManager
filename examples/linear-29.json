@@ -1,0 +1,14 @@
+{
+  "id": "linear-seed-29",
+  "project": "linear",
+  "purpose": "Fit y = 2x - 1 in 40 steps",
+  "variant": "adam-005",
+  "seed": 29,
+  "args": ["--seed", "29"],
+  "hardware": "CPU",
+  "script": "linear.py",
+  "checkpoint": "linear.pt",
+  "result_path": "result.json",
+  "reserve_cu": 1,
+  "poll_seconds": 5
+}

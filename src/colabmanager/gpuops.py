@@ -40,7 +40,9 @@ def fleet() -> dict[str, Any]:
     return result
 
 
-def _wait_server(server: str, ids: list[str], timeout: float) -> dict[str, dict[str, Any]]:
+def _wait_server(
+    server: str, ids: list[str], timeout: float, with_results: bool
+) -> dict[str, dict[str, Any]]:
     # GPUOps needs positive whole seconds. Leave time for CLI startup and JSON output.
     try:
         result = invoke(
@@ -51,6 +53,8 @@ def _wait_server(server: str, ids: list[str], timeout: float) -> dict[str, dict[
             "--timeout",
             str(max(1, int(timeout - 1))),
             "--fail-fast",
+            # Compact waits omit completed files while a sibling is still running.
+            *(["--full"] if with_results else []),
             timeout=timeout,
         )
     except Problem as exc:
@@ -72,11 +76,16 @@ def _wait_server(server: str, ids: list[str], timeout: float) -> dict[str, dict[
             item["observation_error"] = error or "gpuops_unavailable"
         elif not row.get("status"):
             item["observation_error"] = error
+        if with_results:
+            item["result"] = row.get("observation", {}).get("result", {})
+            item["result_path_reused"] = row.get("result_path_reused", False)
         observations[run_id] = item
     return observations
 
 
-def observe_jobs(runs: list[Run], timeout: float) -> dict[str, dict[str, Any]]:
+def observe_jobs(
+    runs: list[Run], timeout: float, *, with_results: bool = False
+) -> dict[str, dict[str, Any]]:
     """Read GPUOps jobs by local experiment ID. A short wait may yield no status yet."""
     snapshots: dict[str, dict[str, Any]] = {}
     groups: dict[str, list[str]] = {}
@@ -95,7 +104,8 @@ def observe_jobs(runs: list[Run], timeout: float) -> dict[str, dict[str, Any]]:
     if groups:
         with ThreadPoolExecutor(max_workers=len(groups)) as pool:
             waits = {
-                host: pool.submit(_wait_server, host, ids, timeout) for host, ids in groups.items()
+                host: pool.submit(_wait_server, host, ids, timeout, with_results)
+                for host, ids in groups.items()
             }
             for item in snapshots.values():
                 if not item["observation_error"]:
@@ -108,12 +118,21 @@ def manifest(run: Run) -> dict[str, Any]:
     if not spec.lab or not spec.checkpoint:
         raise Problem("lab_not_configured", "Set lab and checkpoint in the manifest.")
     lab = spec.lab
+    metadata = {
+        # GPUOps reserves gpuops.batch_id for its own multi-manifest submissions.
+        "colabmanager.batch_id": spec.batch_id,
+        "purpose": spec.purpose,
+        "variant": spec.variant,
+        "seed": spec.seed,
+        "result_path": spec.result_path,
+    }
     return {
         "api_version": "gpuops/v1",
         "id": spec.id,
         "project": spec.project,
         "working_directory": str(PurePosixPath(lab.directory) / spec.id),
         "command": [lab.python, spec.script, *spec.args, lab.resume_flag, spec.checkpoint],
+        "metadata": {k: str(v) for k, v in metadata.items() if v is not None},
         "resources": {
             "host": lab.host,
             "gpu_count": lab.gpu_count,
@@ -123,12 +142,43 @@ def manifest(run: Run) -> dict[str, Any]:
     }
 
 
-def transfer(run: Run, job: dict[str, Any]) -> None:
-    host = job["resources"]["host"]
+def _ssh_host(host: str) -> str:
     servers = invoke("server", "list").get("servers", [])
     ssh = next((s["ssh_host"] for s in servers if s["id"] == host), None)
     if not ssh:
         raise Problem("unknown_host", f"{host} is not registered in GPUOps.")
+    return ssh
+
+
+def result_path(run: Run) -> str:
+    """Derive the only permitted result path from the local experiment manifest."""
+    spec = run.spec
+    if not spec.lab or not spec.result_path:
+        raise Problem("lab_not_configured", "Declare a lab and a result_path.")
+    return str(PurePosixPath(spec.lab.directory) / spec.id / spec.result_path)
+
+
+def read_result(run: Run, limit: int) -> bytes:
+    """GPUOps observes file metadata only. Read at most one requested summary."""
+    if not run.spec.lab:
+        raise Problem("lab_not_configured", "Declare a lab.")
+    ssh = _ssh_host(run.spec.lab.host)
+    try:
+        return subprocess.run(
+            ["ssh", "-oBatchMode=yes", ssh, "head", "-c", str(limit), "--", result_path(run)],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=15,
+            check=True,
+        ).stdout
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise Problem("result_unavailable", "Could not read the declared lab result.") from exc
+
+
+def transfer(run: Run, job: dict[str, Any]) -> None:
+    host = job["resources"]["host"]
+    ssh = _ssh_host(host)
     remote = job["working_directory"]
     files = [run.folder / "inputs" / name for name in run.spec.uploads]
     if run.spec.checkpoint:

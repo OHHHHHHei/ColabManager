@@ -20,6 +20,42 @@ colabmgr status --json
 
 每个账号独立保存凭证，访问令牌会自动刷新。授权失效时使用 `colabmgr account login research`，忘记本地登录使用 `colabmgr account remove research`。原有官方 CLI 登录、本地实验历史和 Google 端授权不会被移除。
 
+## 先估算算力和费用
+
+```sh
+colabmgr route examples/linear.json --dry-run --accounts research second --gpu A100,T4 --json
+```
+
+`route` 查询指定账号的占用、余额、设备资格和预留额度，并说明推荐或排除的原因。它不会排队或分配实例。清单里填写 `expected_minutes` 后可以估算额度需求和保存前能否跑完。估算采用同机型、单实例的历史消耗速率，显示样本量和范围。没有有效样本时标为未知。资格不能保证现货。
+
+## 批量实验与指标汇总
+
+先在本地预览两个不同种子的 PyTorch 训练。去掉 `--dry-run` 才会提交并消耗算力。一个账号按顺序运行，传两个授权账号时按清单顺序分别提交。
+
+```sh
+colabmgr batch submit fit examples/linear.json examples/linear-29.json --accounts research --wait 10m --dry-run --json
+colabmgr batch list --json
+colabmgr batch show fit --json
+colabmgr wait --batch fit --timeout 15m --json
+colabmgr recap --batch fit --metric mse --json
+```
+
+也可以在单次 `submit` 时加 `--batch fit`。清单用 `result_path` 声明 JSON 指标文件。汇总分别报告程序状态、文件状态和指标，项目、批次、实验目的、变体一致且有至少两个不同种子的有效结果才计算均值和范围。重复种子单列。详见[批次和结果](docs/experiments.md#batches-and-results)。
+
+## 排障与断点恢复
+
+```sh
+colabmgr doctor --live --with-lab --since 1d --json
+colabmgr events ID --json
+colabmgr recover ID --json
+```
+
+`doctor` 默认读取本地记录，`--live` 核实 Colab 实例，`--with-lab` 查询 GPUOps。`events` 列出每段运行的阶段和最近下载的断点。下载时的日志进度可能滞后。训练器加载断点后上报 `restore` 进度时，摘要会给出 `restored_step`。
+
+`recover` 默认只给建议。确认符合已有授权后，Agent 可执行 `colabmgr recover ID --apply --json` 接回中断的监控，或在实例意外消失后从本地断点在原账号重试一次。恢复前复查授权、预算与占用。额度暂停继续用 `plan`，人工暂停保持暂停。
+
+在 Mac 的实验清单中设置 `"keep_awake": true`，监控期间会通过系统自带的 `caffeinate` 防止空闲休眠。合盖、主动睡眠、断网和关机仍会中断本地监控。
+
 ## 指定 GPU 和排队
 
 用 `--gpu G4` 只等 G4。如果实验在两种卡上都能跑，用 `--gpu G4,A100` 按这个顺序尝试。拿到卡后监控器会直接上传文件并启动训练。以下命令假设你已经准备好 `train.json`。

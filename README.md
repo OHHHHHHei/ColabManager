@@ -34,6 +34,19 @@ Choose the intended Google account in the browser and paste the authorization co
 - `eligible_gpus` lists models the account can request. Allocation still depends on capacity.
 - Each instance has a `managed_run` ID or `null` for external work. A failed lookup produces a field-level error and leaves the other results available.
 
+## Plan, diagnose and recover
+
+```sh
+colabmgr route examples/linear.json --dry-run --accounts research second --gpu A100,T4 --json
+colabmgr doctor --live --with-lab --since 1d --json
+colabmgr events ID --json
+colabmgr recover ID --json
+```
+
+`route` checks accounts without reserving a runtime. Set `expected_minutes` in the manifest to estimate whether a session can cover training and a save window. Historical CU rates are estimates. Eligibility does not guarantee an available GPU.
+
+`recover` previews the next action. Within the experiment's authorization, `recover ID --apply` can reattach a stopped monitor or retry an unexpected runtime loss once from a downloaded checkpoint on the original account. For a budget pause use `plan`. See [diagnostics and recovery](docs/experiments.md#diagnostics-and-recovery).
+
 ## Try a short CPU experiment
 
 This step creates a real Colab runtime and may consume compute units.
@@ -48,6 +61,18 @@ colabmgr history --json
 ```
 
 The example counts to 16, writes a checkpoint and a result, then releases its runtime. Find downloaded files at the `artifacts` path returned by `job`. Use a fresh `--run-id` for an intentional repeat. A queued response means the local monitor has been launched. See `job` for the actual allocation and execution status.
+
+## Run a pair of seeds
+
+The first command checks both manifests locally. Remove `--dry-run` to schedule two real CPU jobs on one account. To run in parallel, pass two authorized aliases in manifest order.
+
+```sh
+colabmgr batch submit fit examples/linear.json examples/linear-29.json --accounts research --wait 10m --dry-run --json
+colabmgr wait --batch fit --timeout 15m --json
+colabmgr recap --batch fit --metric mse --json
+```
+
+The [batch guide](docs/experiments.md#batches-and-results) explains how to inspect a partial submission, group independent seeds, and read a declared result after a GPUOps handoff.
 
 ## Follow experiments across sessions
 

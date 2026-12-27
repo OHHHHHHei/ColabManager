@@ -49,6 +49,13 @@ class Experiment(BaseModel):
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
     id: str = Field(pattern=r"^[a-z0-9][a-z0-9._-]{0,63}$")
     project: str = Field(default="colabmanager", min_length=1, max_length=96)
+    batch_id: str | None = Field(default=None, pattern=r"^[a-z0-9][a-z0-9._-]{0,63}$")
+    purpose: str | None = Field(default=None, min_length=1, max_length=256)
+    variant: str | None = Field(default=None, min_length=1, max_length=96)
+    seed: int | None = Field(default=None, strict=True)
+    result_path: Filename | None = None
+    expected_minutes: float | None = Field(default=None, gt=0)
+    keep_awake: bool = False
     script: Filename
     hardware: Literal["CPU", GPU] = "CPU"
     fallback_gpus: list[GPU] = []
@@ -111,6 +118,8 @@ class Experiment(BaseModel):
     def distinct_files(self) -> Self:
         if self.lab and not self.checkpoint:
             raise ValueError("A lab destination requires a checkpoint")
+        if self.result_path and self.result_path not in self.outputs:
+            self.outputs.append(self.result_path)
         names = self.uploads + self.outputs + ([self.checkpoint] if self.checkpoint else [])
         if any(name.startswith("colabmgr-") for name in names):
             raise ValueError("File names starting with colabmgr- are reserved for the supervisor")
@@ -212,6 +221,11 @@ class SessionSummary(BaseModel):
     """Evidence from a released Colab session under the same experiment ID."""
 
     account: str
+    hardware: str | None = None
+    milestones: dict[str, str] = {}
+    checkpoint_at: str | None = None
+    checkpoint_progress: dict[str, object] | None = None
+    first_progress: dict[str, object] | None = None
     ended_at: str
     usage: Usage
     progress: dict[str, object] | None
@@ -240,9 +254,14 @@ class Run(BaseModel):
     endpoint: str | None = None
     created_at: str = Field(default_factory=timestamp)
     updated_at: str = Field(default_factory=timestamp)
+    milestones: dict[str, str] = {}
     released: bool = False
     exit_code: int | None = None
     checkpoint_version: int | None = None
+    checkpoint_at: str | None = None
+    checkpoint_progress: dict[str, object] | None = None
+    first_progress: dict[str, object] | None = None
+    recovery_attempts: int = 0
     progress: dict[str, object] | None = None
     usage: Usage | None = None
     save_in_minutes: float | None = None
@@ -272,6 +291,12 @@ class Run(BaseModel):
 
     def save(self) -> None:
         self.updated_at = timestamp()
+        # One entry per stage, even through repeated allocation backoff and polling.
+        if self.checkpoint_at:
+            self.milestones["checkpoint"] = self.checkpoint_at
+        if self.released:
+            self.milestones.setdefault("released", self.updated_at)
+        self.milestones.setdefault(self.phase, self.updated_at)
         write_json(self.folder / "run.json", self.model_dump())
 
     def queue_entries(self) -> Iterator["Run"]:
@@ -301,10 +326,15 @@ class Run(BaseModel):
         race: list[str] | None = None,
         alternates: list[str] | None = None,
         thread: str | None = None,
+        batch_id: str | None = None,
         gpu: str | None = None,
         wait: int | None = None,
     ) -> Self:
         spec = Experiment.read(manifest, gpu, wait)
+        if batch_id is not None:
+            if spec.batch_id and spec.batch_id != batch_id:
+                raise Problem("batch_mismatch", f"{spec.id} already names another batch.")
+            spec.batch_id = identifier(batch_id)
         if run_id is not None:
             spec.id = identifier(run_id)
         choices = [identifier(name) for name in (alternates or [])]
@@ -372,6 +402,16 @@ class Contender(Run):
 
 def runs() -> list[Run]:
     return [Run.load(p.parent.name) for p in sorted((root() / "runs").glob("*/run.json"))]
+
+
+def uncertain_requests(records: list[Run]) -> dict[str, list[str]]:
+    """Historical ownership gaps are distinct from current account occupancy."""
+    result: dict[str, list[str]] = {}
+    for run in records:
+        for entry in run.queue_entries():
+            if entry.phase == "allocation_unknown":
+                result.setdefault(entry.account, []).append(run.spec.id)
+    return result
 
 
 def active_queue(records: list[Run]) -> list[Run]:

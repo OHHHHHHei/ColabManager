@@ -2,6 +2,7 @@
 
 import fcntl
 import json
+import os
 import subprocess
 import sys
 import threading
@@ -15,7 +16,7 @@ from typing import Any
 from . import agent, gpuops, guard, race, scheduler
 from .colab import Colab, Instance
 from .jobs import TERMINAL, WAITING, Experiment, Run, run_dir
-from .local import Problem, problem
+from .local import Problem, problem, timestamp
 from .remote import RECEIPT
 
 SYNC_ATTEMPTS = 3
@@ -104,6 +105,9 @@ def collect(run: Run, vm: Instance, receipt: dict[str, Any]) -> None:
     if checkpoint and version is not None and version != run.checkpoint_version:
         vm.download(checkpoint, run.artifacts / checkpoint)
         run.checkpoint_version = version
+        run.checkpoint_at = timestamp()
+        # A receipt describes the trainer's output, not the contents of an opaque checkpoint.
+        run.checkpoint_progress = run.progress
         run.save()
 
     if run.exit_code is None:
@@ -240,6 +244,9 @@ def locked_run(run_id: str) -> Iterator[Run]:
 def watch(run_id: str) -> Run:
     """Reattach using the saved phase. Never resubmit code after a disconnect."""
     with locked_run(run_id) as run:
+        if run.spec.keep_awake and sys.platform == "darwin":
+            # macOS drops this idle-sleep assertion when the controller process exits.
+            subprocess.Popen(["/usr/bin/caffeinate", "-i", "-w", str(os.getpid())])
         result = monitor(run)
         agent.notify(result)
         return result
