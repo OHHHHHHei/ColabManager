@@ -18,12 +18,16 @@ def annotate(run: Run, row: dict[str, Any]) -> None:
     if not row["terminal"] and row["actor"] not in {"agent", "user"}:
         return
     action = row["next_action"]
-    parts = [run.spec.id, str(len(run.previous) + 1), row["status"], action]
+    # During a GPUOps outage wait may retain an older status than a new read.
+    status = run.phase if action == "inspect_lab" else row["status"]
+    parts = [run.spec.id, str(len(run.previous) + 1), status, action]
     if action == "watch":
         parts.append(run.updated_at)
     elif action == "inspect_allocation":
-        parts.extend(row.get("uncertain_accounts", []))
-    elif run.phase != "lab_submitted" and row["reason"]:
+        parts.extend(sorted(row.get("uncertain_accounts", [])))
+    elif action == "reauth":
+        parts.extend(sorted(row["reauth_accounts"]))
+    elif (run.phase != "lab_submitted" or action == "inspect_lab") and row["reason"]:
         parts.append(row["reason"])
     event_id = ":".join(parts)
     row["event_id"] = event_id

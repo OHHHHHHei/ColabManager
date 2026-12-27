@@ -65,7 +65,7 @@ def check_source(run: Run) -> Usage:
     if not run.usage or run.pause_reason not in {"budget", "requested"}:
         raise Problem("not_transferable", "Check the pause reason and source account budget.")
 
-    if depleted and not (run.spec.lab and run.pause_reason == "budget"):
+    if depleted and not manual and not (run.spec.lab and run.pause_reason == "budget"):
         raise Problem(
             "not_transferable", "A depleted source requires a configured budget handoff to a lab."
         )
@@ -73,15 +73,15 @@ def check_source(run: Run) -> Usage:
 
 
 def plan(run: Run) -> Plan:
-    """A depleted source can only hand off a saved budget pause to the lab."""
+    """Recheck a manual pause locally. A depleted budget pause may only move to the lab."""
     source = check_source(run)
     rate = source.cu_per_hour
     minimum = run.spec.minimum_balance(rate)
-    if source.balance_cu <= 0 and run.spec.lab:
+    if source.balance_cu <= 0 and run.pause_reason == "budget" and run.spec.lab:
         return Plan(candidates=[], minimum_balance_cu=minimum, lab_host=run.spec.lab.host)
 
     itinerary = [session.account for session in run.previous] + [run.account]
-    remaining = [name for name in run.alternates if name not in itinerary]
+    remaining = [name for name in run.alternates if name not in itinerary and source.balance_cu > 0]
     if run.pause_reason == "requested":
         remaining.insert(0, run.account)
     owners = reservations(runs())

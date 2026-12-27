@@ -7,7 +7,7 @@ import pytest
 
 from colabmanager import cli, engine, gpuops, handoff, observer
 from colabmanager.colab import Usage
-from colabmanager.jobs import Run
+from colabmanager.jobs import Contender, Run
 from colabmanager.local import Problem
 
 EXAMPLE = Path(__file__).resolve().parents[1] / "examples" / "cpu.json"
@@ -95,3 +95,40 @@ def test_manual_resume_same_account_and_fresh_incident(monkeypatch: pytest.Monke
         command("acknowledge", "paused:obsolete")
     with pytest.raises(Problem, match="Describe"):
         command("complete", new["event_id"], "--summary", "   ")
+
+
+def test_login_receipt_only_applies_to_affected_accounts() -> None:
+    run = Run.prepare(EXAMPLE, "one", race=["two", "three"])
+    run.endpoint, run.phase = "winner", "running"
+    run.save()
+    first = Contender.read(run, "two")
+    first.phase, first.error = "releasing", "reauth_required"
+    first.save()
+    second = Contender.read(run, "three")
+    second.phase = "releasing"
+    second.save()
+    event = command("inbox")["jobs"][0]["event_id"]
+    command("complete", event, "--summary", "Account two restored")
+    first.phase, first.error = "cancelled", None
+    first.save()
+    second.error = "reauth_required"
+    second.save()
+    row = command("inbox")["jobs"][0]
+    assert row["reauth_accounts"] == ["three"]
+    assert row["event_id"] != event and row["event_state"] == "open"
+    assert observer.wait([run.spec.id], until="action", timeout=0)["ok"]
+
+
+def test_lab_outage_receipt_is_independent_of_cached_status(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    run = Run.prepare(EXAMPLE, "one", "lab")
+    run.phase = "lab_submitted"
+    run.save()
+    running = {"status": "running", "observation_error": None}
+    outage = {"status": None, "observation_error": "gpuops_unavailable"}
+    query = Mock(side_effect=[{"lab": running}, {"lab": outage.copy()}, {"lab": outage.copy()}])
+    monkeypatch.setattr(gpuops, "observe_jobs", query)
+    row = observer.wait(["lab"], until="action", timeout=3)["jobs"][0]
+    assert row["status"] == "running" and row["next_action"] == "inspect_lab"
+    assert command("acknowledge", row["event_id"])["first_receipt"]
