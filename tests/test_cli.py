@@ -88,6 +88,7 @@ def test_agent_workflow(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureF
     monkeypatch.setattr(cli.agent.shutil, "which", lambda _: "codex")
     result = command(monkeypatch, capsys, *args)
     run = Run.load(result["id"])
+    assert result["notification_mode"] == "all"
     assert started == [run.spec.id]
     assert (run.folder / "codex-thread").read_text() == "test-thread"
     assert command(monkeypatch, capsys, "plan", run.spec.id)["error"] == "not_ready"
@@ -102,10 +103,69 @@ def test_agent_workflow(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureF
         lambda alias, *_: Candidate(account=alias, reason="ready", balance_cu=100),
     )
     assert command(monkeypatch, capsys, "plan", run.spec.id)["recommended_account"] == "beta"
+    command(monkeypatch, capsys, "notifications", run.spec.id, "off")
     resume = ("resume", run.spec.id, "--account", "beta")
-    assert command(monkeypatch, capsys, *resume)["account"] == "beta"
+    resumed = command(monkeypatch, capsys, *resume)
+    assert resumed["account"] == "beta" and resumed["notification_mode"] == "off"
     assert command(monkeypatch, capsys, *resume)["error"] == "not_ready"
     assert started == [run.spec.id, run.spec.id]
+
+
+@pytest.mark.parametrize("flags", [(), ("--no-notify",)])
+def test_silent_submit_needs_no_codex_and_still_monitors(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture, flags: tuple[str, ...]
+) -> None:
+    profile = cli.accounts.profile("alpha")
+    profile.parent.mkdir()
+    profile.touch()
+    monkeypatch.delenv("CODEX_THREAD_ID", raising=False)
+    started = []
+    monkeypatch.setattr(cli.engine, "spawn_monitor", started.append)
+    args = ("submit", str(EXAMPLES / "cpu.json"), "--account", "alpha")
+    result = command(monkeypatch, capsys, *args, *flags)
+    assert result["notification_mode"] == "off" and started == [result["id"]]
+    run = Run.load(result["id"])
+    assert not (run.folder / "codex-thread").exists()
+    notices = ("notifications", run.spec.id)
+    assert command(monkeypatch, capsys, *notices, "alerts")["error"] == "unbound_agent"
+    assert command(monkeypatch, capsys, *notices)["notification_mode"] == "off"
+
+
+def test_notifications_change_during_monitoring_without_rebinding(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
+) -> None:
+    profile = cli.accounts.profile("alpha")
+    profile.parent.mkdir()
+    profile.touch()
+    monkeypatch.setenv("CODEX_THREAD_ID", "original-thread")
+    monkeypatch.setattr(cli.agent.shutil, "which", lambda _: "codex")
+    monkeypatch.setattr(cli.engine, "spawn_monitor", Mock())
+    send = Mock(return_value=Mock(returncode=0))
+    monkeypatch.setattr(cli.agent.subprocess, "run", send)
+    args = ("submit", str(EXAMPLES / "cpu.json"), "--account", "alpha", "--gpu", "T4")
+    result = command(monkeypatch, capsys, *args, "--notify-alerts")
+    assert result["notification_mode"] == "alerts"
+    notices = ("notifications", result["id"])
+    with cli.engine.locked_run(result["id"]) as live:
+        cli.agent.started(live)
+        send.assert_not_called()
+        cli.agent.warn(live, "progress_stalled")
+        send.assert_called_once()
+        monkeypatch.setenv("CODEX_THREAD_ID", "unrelated")
+        assert command(monkeypatch, capsys, *notices, "off")["notification_mode"] == "off"
+        live.phase, live.pause_reason = "paused", "budget"
+        live.save()
+        cli.agent.notify(live)
+        send.assert_called_once()
+        snapshot = command(monkeypatch, capsys, "job", live.spec.id)
+        assert snapshot["notification_mode"] == "off" and snapshot["run"]["warning"]
+        assert "original-thread" not in str(snapshot)
+        command(monkeypatch, capsys, *notices, "all")
+        assert command(monkeypatch, capsys, *notices)["notification_mode"] == "all"
+        send.assert_called_once()
+        cli.agent.notify(live)
+        assert send.call_count == 2
+        assert send.call_args.args[0][3] == "original-thread"
 
 
 def test_zero_balance_can_reach_gpuops_without_colab_access(

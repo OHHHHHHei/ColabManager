@@ -7,6 +7,7 @@ import re
 import sys
 from importlib.metadata import version
 from pathlib import Path
+from typing import get_args
 
 from . import accounts, agent, engine, gpuops, handoff, status
 from .jobs import Experiment, Run, reservations, runs
@@ -49,16 +50,18 @@ def submit(args: argparse.Namespace) -> Run:
     for alias in [first, *others, *args.alternates]:
         if not accounts.profile(alias).exists():
             raise Problem("unknown_account", f"Register {alias} before starting this experiment.")
-    return Run.prepare(
+    run = Run.prepare(
         args.manifest.resolve(),
         first,
         args.run_id,
         race=others,
         alternates=args.alternates,
-        thread=agent.current_thread() if args.notify else None,
+        thread=agent.current_thread() if args.notification_mode != "off" else None,
         gpu=args.gpu,
         wait=wait_seconds(args.wait),
     )
+    agent.configure(run, args.notification_mode)
+    return run
 
 
 def run_command(args: argparse.Namespace) -> dict[str, object]:
@@ -67,6 +70,11 @@ def run_command(args: argparse.Namespace) -> dict[str, object]:
         return {"ok": True, "experiment": spec.model_dump(), "wait_seconds": spec.wait_limit}
     if args.command == "queue":
         return status.queue(args.account)
+    if args.command == "notifications":
+        run = Run.load(args.id)
+        if args.mode:
+            agent.configure(run, args.mode)
+        return {"ok": True, "id": run.spec.id, "notification_mode": agent.notification_mode(run)}
     if args.command == "cancel":
         run = engine.cancel(args.id)
         return {"ok": True, "id": run.spec.id, "phase": run.phase, "cancel_requested": True}
@@ -83,6 +91,7 @@ def run_command(args: argparse.Namespace) -> dict[str, object]:
                     "error": r.error,
                     "warning": r.warning,
                     "warning_notification": r.warning_notification,
+                    "notification_mode": agent.notification_mode(r),
                     "notification": r.notification,
                     "pause_reason": r.pause_reason,
                     "lab_run_id": r.lab_run_id,
@@ -114,14 +123,17 @@ def run_command(args: argparse.Namespace) -> dict[str, object]:
                 run = handoff.prepare(paused, args.account)
         if not args.foreground:
             engine.spawn_monitor(run.spec.id)
+            accepted: dict[str, object] = {
+                "ok": True,
+                "id": run.spec.id,
+                "phase": run.phase,
+                "notification_mode": agent.notification_mode(run),
+            }
             if run.race_accounts:
-                return {
-                    "ok": True,
-                    "id": run.spec.id,
-                    "phase": run.phase,
-                    "accounts": run.race_accounts,
-                }
-            return {"ok": True, "id": run.spec.id, "phase": run.phase, "account": run.account}
+                accepted["accounts"] = run.race_accounts
+            else:
+                accepted["account"] = run.account
+            return accepted
         run = engine.watch(run.spec.id)
     elif args.command == "watch":
         run = engine.watch(args.id)
@@ -149,6 +161,7 @@ def run_command(args: argparse.Namespace) -> dict[str, object]:
         "ok": ok,
         "id": run.spec.id,
         "status": run.phase,
+        "notification_mode": agent.notification_mode(run),
         "run": run.model_dump(),
         "queue": status.queue_info(run),
         "artifacts": str(run.artifacts),
@@ -185,6 +198,7 @@ def parser() -> argparse.ArgumentParser:
         "validate": "Check an experiment manifest offline",
         "submit": "Start a new dedicated Colab experiment",
         "queue": "List local Colab jobs in per-account order, including the active owner",
+        "notifications": "Read or change chat notifications without restarting a job",
         "cancel": "Cancel a waiting or allocating experiment without stopping active training",
         "watch": "Resume monitoring an existing run in the foreground",
         "job": "Read the current run record and GPUOps handoff",
@@ -222,12 +236,32 @@ def parser() -> argparse.ArgumentParser:
                 metavar="ALIAS",
                 help="Authorize agent handoff to these accounts before the lab",
             )
-            cmd.add_argument(
+            notices = cmd.add_mutually_exclusive_group()
+            notices.add_argument(
                 "--notify",
-                action="store_true",
-                help="Notify the submitting Codex thread on GPU launch, timeout, pause or error",
+                dest="notification_mode",
+                action="store_const",
+                const="all",
+                help="Send Codex alerts and GPU launch notices",
             )
+            notices.add_argument(
+                "--notify-alerts",
+                dest="notification_mode",
+                action="store_const",
+                const="alerts",
+                help="Notify Codex on warnings, pauses, timeouts and failures only",
+            )
+            notices.add_argument(
+                "--no-notify",
+                dest="notification_mode",
+                action="store_const",
+                const="off",
+                help="Monitor silently and retain all local status and warnings (default)",
+            )
+            cmd.set_defaults(notification_mode="off")
             cmd.add_argument("--run-id", help="Override the experiment ID for a new run")
+        if name == "notifications":
+            cmd.add_argument("mode", nargs="?", choices=get_args(agent.NotificationMode))
         if name == "resume":
             target = cmd.add_mutually_exclusive_group(required=True)
             target.add_argument("--account", help="A ready alias reported by plan")

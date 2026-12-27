@@ -4,7 +4,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
-from . import gpuops
+from . import agent, gpuops
 from .accounts import aliases
 from .colab import Colab
 from .jobs import TERMINAL, Run, active_queue, reservations, runs
@@ -133,6 +133,7 @@ def overview(args: Any) -> dict[str, Any]:
                 "progress": run.progress,
                 "error": run.error,
                 "warning": run.warning,
+                "notification_mode": agent.notification_mode(run),
                 "updated_at": run.updated_at,
                 "save_in_minutes": run.save_in_minutes,
                 "queue": queue_info(run),

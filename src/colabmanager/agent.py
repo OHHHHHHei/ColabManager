@@ -1,18 +1,42 @@
-"""Deliver a checkpoint notice to the original Codex conversation, as GPUOps does."""
+"""Control chat delivery independently of monitoring and the local job record."""
 
+import json
 import os
 import shutil
 import subprocess
+from typing import Literal
 
 from .jobs import Notification, Run
-from .local import Problem
+from .local import Problem, write_json
+
+NotificationMode = Literal["off", "alerts", "all"]
 
 
 def current_thread() -> str:
     thread = os.environ.get("CODEX_THREAD_ID")
     if not thread or not shutil.which("codex"):
-        raise Problem("unbound_agent", "Use --notify in a Codex thread with codex on PATH.")
+        raise Problem("unbound_agent", "Enable notifications in a Codex thread with codex on PATH.")
     return thread
+
+
+def notification_mode(run: Run) -> NotificationMode:
+    """Read the current choice at delivery time, including for parallel GPU requests."""
+    if not (run.folder / "codex-thread").exists():
+        return "off"
+    path = run.folder / "notifications.json"
+    # Older jobs opted in by binding a thread, with no separate mode.
+    return json.loads(path.read_text())["mode"] if path.exists() else "all"
+
+
+def configure(run: Run, mode: NotificationMode) -> None:
+    """Keep the original destination across changes, reattachment and budget handoffs."""
+    if notification_mode(run) == mode:
+        return
+    route = run.folder / "codex-thread"
+    if mode != "off" and not route.exists():
+        route.write_text(current_thread())
+    # A running monitor owns run.json. This setting can change while it holds the lock.
+    write_json(run.folder / "notifications.json", {"mode": mode})
 
 
 def _send(run: Run, message: str) -> Notification:
@@ -33,7 +57,7 @@ def _send(run: Run, message: str) -> Notification:
 
 def started(run: Run) -> None:
     entry = run.allocation
-    if entry.notification or not (run.folder / "codex-thread").exists():
+    if entry.notification or notification_mode(run) != "all":
         return
     if run.spec.hardware == "CPU" and not run.spec.wait_limit:
         return
@@ -52,7 +76,7 @@ def warn(run: Run, reason: str) -> None:
         return
     run.warning = reason
     run.save()
-    if (run.folder / "codex-thread").exists():
+    if notification_mode(run) != "off":
         run.warning_notification = _send(
             run,
             f"[ColabManager] {run.spec.id} on {run.account} reported {reason}. "
@@ -63,8 +87,7 @@ def warn(run: Run, reason: str) -> None:
 
 
 def notify(run: Run) -> None:
-    route = run.folder / "codex-thread"
-    if not route.exists() or run.notification not in {None, "failed"}:
+    if notification_mode(run) == "off" or run.notification not in {None, "failed"}:
         return
     if run.phase == "cancelled" or (run.phase not in {"paused", "failed"} and not run.error):
         return
