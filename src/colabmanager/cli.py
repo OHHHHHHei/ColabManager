@@ -17,6 +17,7 @@ from . import (
     agent,
     batches,
     diagnostics,
+    efficiency,
     engine,
     followup,
     gpuops,
@@ -172,7 +173,9 @@ def run_command(args: argparse.Namespace) -> dict[str, object]:
     if args.command in {"validate", "route"}:
         spec = Experiment.read(args.manifest, args.gpu, wait_seconds(args.wait))
         if args.command == "route":
-            return routing.route(spec, args.accounts, with_lab=args.with_lab)
+            return routing.route(
+                spec, args.accounts, with_lab=args.with_lab, optimize=args.optimize
+            )
         return {"ok": True, "experiment": spec.model_dump(), "wait_seconds": spec.wait_limit}
     if args.command == "queue":
         return status.queue(args.account)
@@ -181,6 +184,10 @@ def run_command(args: argparse.Namespace) -> dict[str, object]:
             raise Problem("invalid_selection", "Supply run IDs or --batch ID.")
         ids = [r.spec.id for r in recent_runs(args)] if args.batch else args.ids
         return observer.wait(ids, until=args.until, timeout=wait_seconds(args.timeout))
+    if args.command == "cost":
+        return efficiency.cost(recent_runs(args))
+    if args.command == "benchmark":
+        return efficiency.benchmark(recent_runs(args))
     if args.command == "recap":
         return recap.recap(recent_runs(args), metric=args.metric)
     if args.command == "doctor":
@@ -372,6 +379,8 @@ def parser() -> argparse.ArgumentParser:
         "complete": "Record a local conclusion or a decision for the user",
         "doctor": "Diagnose runs and optionally check live resources",
         "recover": "Inspect recovery options or explicitly reattach or restore a checkpoint",
+        "cost": "Estimate Colab CU, queue time and training time from local records",
+        "benchmark": "Compare training time and CU per 1,000 steps by GPU",
         "recap": "Summarize outcomes and a declared numeric metric",
         "events": "Read session milestones and checkpoint observations",
         "job": "Read the current run record and GPUOps handoff",
@@ -391,13 +400,18 @@ def parser() -> argparse.ArgumentParser:
             )
             if name == "route":
                 cmd.add_argument("--accounts", nargs="+", metavar="ALIAS")
+                cmd.add_argument(
+                    "--optimize",
+                    choices=efficiency.METRICS,
+                    help="Rank by comparable local training history",
+                )
                 cmd.add_argument("--dry-run", action="store_true", help="Always read-only")
                 cmd.add_argument("--with-lab", action="store_true")
         elif name == "queue":
             cmd.add_argument("--account")
-        elif name in {"history", "inbox", "doctor", "recap"}:
+        elif name in {"history", "inbox", "doctor", "recap", "cost", "benchmark"}:
             filters(cmd)
-            if name in {"doctor", "recap"}:
+            if name in {"doctor", "recap", "cost", "benchmark"}:
                 cmd.add_argument("ids", nargs="*", metavar="ID")
             else:
                 cmd.set_defaults(ids=[])

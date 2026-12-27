@@ -12,6 +12,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_valida
 
 from .colab import Usage
 from .local import Problem, identifier, root, timestamp, write_json
+from .measurements import Measurements
 
 Filename = Annotated[str, Field(pattern=r"^[a-zA-Z0-9_][a-zA-Z0-9_.-]*$")]
 GPU = Literal["T4", "L4", "A100", "G4", "H100"]
@@ -222,7 +223,9 @@ class SessionSummary(BaseModel):
 
     account: str
     hardware: str | None = None
+    waited_seconds: float | None = None
     milestones: dict[str, str] = {}
+    measurements: Measurements = Field(default_factory=Measurements)
     checkpoint_at: str | None = None
     checkpoint_progress: dict[str, object] | None = None
     first_progress: dict[str, object] | None = None
@@ -255,6 +258,7 @@ class Run(BaseModel):
     created_at: str = Field(default_factory=timestamp)
     updated_at: str = Field(default_factory=timestamp)
     milestones: dict[str, str] = {}
+    measurements: Measurements = Field(default_factory=Measurements)
     released: bool = False
     exit_code: int | None = None
     checkpoint_version: int | None = None
@@ -267,6 +271,16 @@ class Run(BaseModel):
     save_in_minutes: float | None = None
     error: str | None = None
     lab_run_id: str | None = None
+
+    @property
+    def waited_seconds(self) -> float | None:
+        """Legacy records have no observed queue interval."""
+        entry = self.allocation
+        if entry.finished_at is not None:
+            return max(0.0, entry.finished_at - entry.entered_at)
+        if "allocation" in self.model_fields_set and self.phase in WAITING | {"allocating"}:
+            return max(0.0, time.time() - entry.entered_at)
+        return None
 
     @property
     def deadline(self) -> float | None:

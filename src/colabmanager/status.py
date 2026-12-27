@@ -1,6 +1,5 @@
 """Read-only snapshots. Failure on one account must not hide another."""
 
-import time
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
@@ -16,13 +15,13 @@ def queue_info(run: Run) -> dict[str, Any]:
     entry = run.allocation
     # Older records have no observed wait interval.
     known = "allocation" in run.model_fields_set
-    elapsed = (entry.finished_at or time.time()) - entry.entered_at
+    elapsed = run.waited_seconds
     result: dict[str, Any] = {
         "targets": run.spec.targets,
         "target": entry.target if known else run.spec.hardware,
         "attempts": entry.attempts if known else None,
         "reason": entry.reason,
-        "waited_seconds": max(0, int(elapsed)) if known else None,
+        "waited_seconds": int(elapsed) if elapsed is not None else None,
         "next_attempt_at": entry.next_attempt_at,
         "deadline": run.deadline if known else None,
         "cancel_requested": (run.folder / CANCEL).exists(),

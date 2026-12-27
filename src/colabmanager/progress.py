@@ -2,6 +2,7 @@
 
 import json
 import time
+from collections.abc import Iterator
 from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
@@ -18,16 +19,20 @@ class Sample(BaseModel):
     timestamp: float
 
 
-def progress(tail: str) -> dict[str, Any] | None:
-    previous: Sample | None = None
-    latest: Sample | None = None
+def reports(tail: str) -> Iterator[Sample]:
     for line in tail.splitlines():
         if not line.startswith(PREFIX):
             continue
         try:
-            current = Sample.model_validate(json.loads(line[len(PREFIX) :]))
+            yield Sample.model_validate(json.loads(line[len(PREFIX) :]))
         except (ValueError, ValidationError):
             continue
+
+
+def progress(tail: str | list[Sample]) -> dict[str, Any] | None:
+    previous: Sample | None = None
+    latest: Sample | None = None
+    for current in reports(tail) if isinstance(tail, str) else tail:
         if latest and (current.phase, current.total) == (latest.phase, latest.total):
             if (
                 current.current > latest.current

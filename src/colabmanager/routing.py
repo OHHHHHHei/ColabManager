@@ -4,7 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 from statistics import median
 from typing import Any
 
-from . import gpuops, status
+from . import efficiency, gpuops, status
 from .accounts import aliases
 from .colab import Usage
 from .jobs import Experiment, Run, reservations, runs, uncertain_requests
@@ -15,18 +15,44 @@ def _rates(records: list[Run]) -> dict[str, list[float]]:
     """Account burn is attributable to one model only with a single assignment."""
     rates: dict[str, list[float]] = {}
 
-    def add(hardware: str | None, usage: Usage | None) -> None:
-        if hardware and usage and usage.assignments == 1 and usage.cu_per_hour > 0:
-            rates.setdefault(hardware, []).append(usage.cu_per_hour)
-
     for run in records:
-        # Older records may only name the requested hardware. Never guess a fallback.
-        only = None if run.spec.fallback_gpus else run.spec.hardware
-        for session in run.previous:
-            add(session.hardware or only, session.usage)
-        if run.endpoint and run.failure != "hardware_mismatch":
-            add(run.allocation.target or only, run.usage)
+        for model, session in efficiency.sessions(run):
+            rate = session.measurements.rate(session.usage)
+            if model and rate:
+                rates.setdefault(model, []).append(rate)
     return rates
+
+
+def _preferences(spec: Experiment, records: list[Run], objective: str) -> dict[str, Any]:
+    """Change the preference order only when all requested models are comparable."""
+    metric = efficiency.METRICS[objective]
+    target = efficiency.workload(spec)
+    peers = [run for run in records if efficiency.workload(run.spec) == target]
+    groups = efficiency.benchmark(peers)["groups"]
+    history = {group["hardware"]: group for group in groups}
+    scores = {}
+    for model in spec.targets:
+        group = history.get(model, {})
+        scores[model] = {
+            "median": group.get(metric),
+            "samples": group.get(f"{metric}_samples", 0),
+            "range": group.get(f"{metric}_range"),
+        }
+    order = spec.targets
+    if len(order) == 1:
+        reason = "single_model"
+    elif any(item["median"] is None for item in scores.values()):
+        reason = "incomplete_history"
+    else:
+        order.sort(key=lambda model: scores[model]["median"])
+        reason = "matched_history"
+    return {
+        "objective": objective,
+        "metric": metric,
+        "reason": reason,
+        "order": order,
+        "models": scores,
+    }
 
 
 def _estimate(spec: Experiment, usage: Usage, rates: list[float]) -> dict[str, Any]:
@@ -59,18 +85,18 @@ def _estimate(spec: Experiment, usage: Usage, rates: list[float]) -> dict[str, A
     }
 
 
-def _rank(spec: Experiment, row: dict[str, Any]) -> tuple[bool, bool, int, float]:
+def _rank(spec: Experiment, row: dict[str, Any], order: list[str]) -> tuple[bool, bool, int, float]:
     """Prefer a predicted fit, then requested hardware order, then higher balance."""
     return (
         row["reason"] != "ready",
         spec.expected_minutes is not None and row["estimate"]["fits_expected"] is not True,
-        spec.targets.index(row["hardware"]),
+        order.index(row["hardware"]),
         -row["balance_cu"],
     )
 
 
 def _candidate(
-    spec: Experiment, alias: str, owner: str | None, rates: dict[str, list[float]]
+    spec: Experiment, alias: str, owner: str | None, rates: dict[str, list[float]], order: list[str]
 ) -> dict[str, Any]:
     row: dict[str, Any] = {"account": alias, "reserved_by": owner}
     if owner:
@@ -92,13 +118,20 @@ def _candidate(
         elif estimate["fits_expected"] is False:
             reason = "insufficient_runtime"
         choices.append({**row, "hardware": hardware, "estimate": estimate, "reason": reason})
-    best = min(choices, key=lambda item: _rank(spec, item))
+    best = min(choices, key=lambda item: _rank(spec, item, order))
     skipped = choices[: targets.index(best["hardware"])]
     if skipped:
-        best["skipped_targets"] = {
-            item["hardware"]: "rate_unknown" if item["reason"] == "ready" else item["reason"]
-            for item in skipped
-        }
+        reasons = {}
+        for item in skipped:
+            why = item["reason"]
+            if why == "ready":
+                why = (
+                    "rate_unknown"
+                    if best["estimate"]["fits_expected"] and not item["estimate"]["fits_expected"]
+                    else "benchmark_preference"
+                )
+            reasons[item["hardware"]] = why
+        best["skipped_targets"] = reasons
     return best
 
 
@@ -121,7 +154,11 @@ def _lab(spec: Experiment) -> dict[str, Any]:
 
 
 def route(
-    spec: Experiment, accounts: list[str] | None = None, *, with_lab: bool = False
+    spec: Experiment,
+    accounts: list[str] | None = None,
+    *,
+    with_lab: bool = False,
+    optimize: str | None = None,
 ) -> dict[str, Any]:
     """Suggest a single allowed model. Eligibility is not a capacity observation."""
     selected = aliases() if accounts is None else [identifier(name) for name in accounts]
@@ -130,9 +167,11 @@ def route(
     records = runs()
     owners = reservations(records)
     rates = _rates(records)
+    preferences = _preferences(spec, records, optimize) if optimize else None
+    order = preferences["order"] if preferences else spec.targets
 
     def inspect(alias: str) -> dict[str, Any]:
-        return _candidate(spec, alias, owners.get(alias), rates)
+        return _candidate(spec, alias, owners.get(alias), rates, order)
 
     with ThreadPoolExecutor(max_workers=6) as pool:
         candidates = list(pool.map(inspect, selected))
@@ -141,7 +180,7 @@ def route(
         if row["account"] in uncertain:
             row["uncertain_run_ids"] = uncertain[row["account"]]
     ready = [row for row in candidates if row["reason"] == "ready"]
-    best = min(ready, key=lambda item: _rank(spec, item), default=None)
+    best = min(ready, key=lambda item: _rank(spec, item, order), default=None)
     reason = "no_ready_account" if selected else "no_accounts"
     if best:
         if best["estimate"]["fits_expected"]:
@@ -163,6 +202,8 @@ def route(
         "reason": reason,
         "candidates": candidates,
     }
+    if preferences:
+        result["optimization"] = preferences
     if with_lab:
         result["lab"] = _lab(spec)
     return result
