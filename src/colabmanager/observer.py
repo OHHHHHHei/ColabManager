@@ -5,7 +5,7 @@ import time
 from datetime import datetime
 from typing import Any
 
-from . import actions, agent, gpuops, recovery
+from . import actions, agent, followup, gpuops, recovery
 from .jobs import TERMINAL, WAITING, Run
 
 LAB_TERMINAL = {"succeeded", "failed", "cancelled"}
@@ -80,6 +80,8 @@ def brief(run: Run, lab: dict[str, Any] | None = None) -> dict[str, Any]:
         "notification_mode": agent.notification_mode(run),
         "updated_at": run.updated_at,
     }
+    if handoff := followup.summary(run):
+        row["followup"] = handoff
     if unknown:
         row["uncertain_accounts"] = [e.account for e in unknown]
         row["missing_request_ids"] = [e.account for e in unknown if not e.allocation.request_id]

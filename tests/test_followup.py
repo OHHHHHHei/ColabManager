@@ -39,7 +39,9 @@ def test_default_handoff_is_shared_and_silent(run: Run, monkeypatch: pytest.Monk
     assert item["owner"] == "claude-code" and item["delivery"] == "silent"
     assert command(*args) == item
     assert command("followup", "list") == {"ok": True, "followups": [followup.summary(run)]}
-    assert "local notes" not in str(item)
+    brief = command("job", "trial", "--brief")
+    assert brief["followup"] == followup.summary(run)
+    assert "local notes" not in str(brief)
     monkeypatch.setenv("CODEX_THREAD_ID", "another-session")
     with pytest.raises(cli.Problem, match="--owner"):
         command(*args)
