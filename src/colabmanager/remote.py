@@ -64,16 +64,17 @@ def supervise(
             length = min(size, LOG_TAIL_BYTES)
             output.seek(size - length)
             tail = output.read(length).decode("utf-8", errors="replace")
-        saved = None
+        saved = checkpoint_bytes = None
         if path and path.is_file():
-            version = path.stat().st_mtime_ns
-            if version != initial:
-                saved = version
+            info = path.stat()
+            if info.st_mtime_ns != initial:
+                saved, checkpoint_bytes = info.st_mtime_ns, info.st_size
         data = {
             "exit_code": code,
             "stop_requested": stop.exists(),
             "forced": forced,
             "checkpoint_version": saved,
+            "checkpoint_bytes": checkpoint_bytes,
             "log": tail,
             "log_bytes": size,
             "timestamp": time.time(),

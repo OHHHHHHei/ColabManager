@@ -255,7 +255,7 @@ def run_command(args: argparse.Namespace) -> dict[str, object]:
             "account": run.account,
             "reason": run.pause_reason,
             "progress": run.progress,
-            "checkpoint": str(run.artifacts / str(run.spec.checkpoint)),
+            "checkpoint": str(run.checkpoint_path),
             **options.model_dump(),
         }
     if args.command in {"submit", "resume", "recover"}:

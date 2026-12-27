@@ -100,6 +100,10 @@ def brief(run: Run, lab: dict[str, Any] | None = None) -> dict[str, Any]:
         row["batch_id"] = run.spec.batch_id
     if run.checkpoint_at:
         row.update(checkpoint_at=run.checkpoint_at, checkpoint_progress=run.checkpoint_progress)
+    if run.checkpoint_sync:
+        row["checkpoint_sync"] = run.checkpoint_sync.model_dump()
+    if run.spec.checkpoint:
+        row["effective_save_minutes"] = run.budget_spec.save_minutes
     if run.previous:
         row["source_checkpoint_progress"] = run.previous[-1].checkpoint_progress
         row["first_progress"] = run.first_progress

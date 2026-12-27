@@ -13,10 +13,10 @@ from contextlib import contextmanager
 from importlib.resources import files
 from typing import Any
 
-from . import agent, followup, gpuops, guard, race, scheduler
+from . import agent, checkpoints, followup, gpuops, guard, race, scheduler
 from .colab import Colab, Instance
 from .jobs import TERMINAL, WAITING, Experiment, Run, run_dir
-from .local import Problem, problem, timestamp
+from .local import Problem, problem
 from .remote import RECEIPT
 
 SYNC_ATTEMPTS = 3
@@ -72,8 +72,9 @@ def start(run: Run, api: Colab, vm: Instance | None = None) -> Future[None] | No
     try:
         for name in spec.uploads:
             vm.upload(run.folder / "inputs" / name, name)
-        if run.previous and spec.checkpoint:
-            vm.upload(run.artifacts / spec.checkpoint, spec.checkpoint)
+        checkpoint = run.checkpoint_path
+        if run.previous and checkpoint:
+            vm.upload(checkpoint, checkpoint.name)
     except Exception:
         # No training was submitted, so this newly allocated VM can be released.
         run.phase, run.error = "releasing", "upload_failed"
@@ -100,16 +101,7 @@ def collect(run: Run, vm: Instance, receipt: dict[str, Any]) -> None:
         run.phase = "syncing"
         run.save()
 
-    checkpoint = run.spec.checkpoint
-    version = receipt["checkpoint_version"]
-    if checkpoint and version is not None and version != run.checkpoint_version:
-        vm.download(checkpoint, run.artifacts / checkpoint)
-        run.checkpoint_version = version
-        run.checkpoint_at = timestamp()
-        # A receipt describes the trainer's output, not the contents of an opaque checkpoint.
-        run.checkpoint_progress = run.progress
-        run.save()
-
+    checkpoints.sync(run, vm)
     if run.exit_code is None:
         return
 

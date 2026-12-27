@@ -57,7 +57,7 @@ def _diagnose(run: Run) -> tuple[str, str, str]:
         return "checkpoint", "checkpoint_missing", "inspect_checkpoint"
     if not run.usage:
         return "budget", "usage_unknown", "inspect_failure"
-    if run.usage.balance_cu <= run.spec.minimum_balance(run.usage.cu_per_hour):
+    if run.usage.balance_cu <= run.budget_spec.minimum_balance(run.usage.cu_per_hour):
         return "budget", "low_budget", "inspect_failure"
     return "runtime", "instance_lost", "recover"
 
@@ -88,7 +88,7 @@ def prepare(run: Run) -> Run:
     with reserve_account(run.account):
         assert run.usage
         reason, _ = status.availability(
-            run.spec, status.snapshot(run.account), run.usage.cu_per_hour
+            run.budget_spec, status.snapshot(run.account), run.usage.cu_per_hour
         )
         if reason != "ready":
             raise Problem(reason, f"Recovery on {run.account} deferred. The checkpoint is intact.")

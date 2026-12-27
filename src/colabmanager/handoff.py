@@ -76,7 +76,8 @@ def plan(run: Run) -> Plan:
     """Recheck a manual pause locally. A depleted budget pause may only move to the lab."""
     source = check_source(run)
     rate = source.cu_per_hour
-    minimum = run.spec.minimum_balance(rate)
+    spec = run.budget_spec
+    minimum = spec.minimum_balance(rate)
     if source.balance_cu <= 0 and run.pause_reason == "budget" and run.spec.lab:
         return Plan(candidates=[], minimum_balance_cu=minimum, lab_host=run.spec.lab.host)
 
@@ -89,7 +90,7 @@ def plan(run: Run) -> Plan:
     def candidate(alias: str) -> Candidate:
         if alias in owners:
             return Candidate(account=alias, reason="busy", reserved_by=owners[alias])
-        return inspect(alias, run.spec, rate)
+        return inspect(alias, spec, rate)
 
     with ThreadPoolExecutor(max_workers=6) as pool:
         rows = list(pool.map(candidate, remaining))
@@ -144,6 +145,7 @@ def _resume_colab(run: Run, account: str, *, recovery: bool = False) -> Run:
         usage=run.usage,
         progress=run.progress,
         checkpoint_at=run.checkpoint_at,
+        checkpoint_sync=run.checkpoint_sync,
         checkpoint_progress=run.checkpoint_progress,
         first_progress=run.first_progress,
         reason=reason,

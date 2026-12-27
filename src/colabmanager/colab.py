@@ -81,8 +81,11 @@ class Instance:
     def download(self, name: str, target: Path) -> None:
         # Preserve the last complete checkpoint during a transfer.
         temp = target.with_suffix(target.suffix + ".part")
-        self._files.download(f"content/{name}", str(temp))
-        temp.replace(target)
+        try:
+            self._files.download(f"content/{name}", str(temp))
+            temp.replace(target)
+        finally:
+            temp.unlink(missing_ok=True)
 
     def execute(self, code: str) -> None:
         runtime = ColabRuntime(self._session.url, self._session.token)

@@ -65,6 +65,9 @@ class Experiment(BaseModel):
     inputs: list[Filename] = []
     outputs: list[Filename] = []
     checkpoint: Filename | None = None
+    checkpoint_dir: str | None = None
+    checkpoint_interval_seconds: int | None = Field(default=None, gt=0, strict=True)
+    checkpoint_interval_steps: int | None = Field(default=None, gt=0, strict=True)
     resume_flag: str | None = "--resume"
     lab: Lab | None = None
     reserve_cu: float = Field(default=0, ge=0)
@@ -119,6 +122,15 @@ class Experiment(BaseModel):
     def distinct_files(self) -> Self:
         if self.lab and not self.checkpoint:
             raise ValueError("A lab destination requires a checkpoint")
+        if self.checkpoint_dir is not None and not Path(self.checkpoint_dir).is_absolute():
+            raise ValueError("Use an absolute controller path for checkpoint_dir")
+        settings = (
+            self.checkpoint_dir,
+            self.checkpoint_interval_seconds,
+            self.checkpoint_interval_steps,
+        )
+        if not self.checkpoint and any(settings):
+            raise ValueError("Checkpoint settings require a checkpoint file name")
         if self.result_path and self.result_path not in self.outputs:
             self.outputs.append(self.result_path)
         names = self.uploads + self.outputs + ([self.checkpoint] if self.checkpoint else [])
@@ -155,6 +167,8 @@ class Experiment(BaseModel):
             issue = exc.errors(include_input=False)[0]
             field = ".".join(str(item) for item in issue["loc"]) or "manifest"
             raise Problem("invalid_manifest", f"{field} — {issue['msg']}") from exc
+        if spec.checkpoint_dir and not Path(spec.checkpoint_dir).is_dir():
+            raise Problem("checkpoint_dir_unavailable", "Mount checkpoint_dir on the controller.")
         for name in spec.uploads:
             if not (manifest.parent / name).is_file():
                 raise Problem("missing_input", f"Missing input {name}.")
@@ -218,6 +232,14 @@ class Allocation(BaseModel):
     notification: Notification | None = None
 
 
+class CheckpointSync(BaseModel):
+    """Last successful transfer as measured on the controller."""
+
+    bytes: int
+    seconds: float
+    bytes_per_second: float | None
+
+
 class SessionSummary(BaseModel):
     """Evidence from a released Colab session under the same experiment ID."""
 
@@ -227,6 +249,7 @@ class SessionSummary(BaseModel):
     milestones: dict[str, str] = {}
     measurements: Measurements = Field(default_factory=Measurements)
     checkpoint_at: str | None = None
+    checkpoint_sync: CheckpointSync | None = None
     checkpoint_progress: dict[str, object] | None = None
     first_progress: dict[str, object] | None = None
     ended_at: str
@@ -262,7 +285,10 @@ class Run(BaseModel):
     released: bool = False
     exit_code: int | None = None
     checkpoint_version: int | None = None
+    observed_checkpoint_version: int | None = None
+    observed_checkpoint_bytes: int | None = None
     checkpoint_at: str | None = None
+    checkpoint_sync: CheckpointSync | None = None
     checkpoint_progress: dict[str, object] | None = None
     first_progress: dict[str, object] | None = None
     recovery_attempts: int = 0
@@ -296,12 +322,31 @@ class Run(BaseModel):
         return self.folder / "artifacts"
 
     @property
+    def checkpoint_path(self) -> Path | None:
+        if not self.spec.checkpoint:
+            return None
+        directory = self.spec.checkpoint_dir
+        folder = Path(directory) / self.spec.id if directory else self.artifacts
+        return folder / self.spec.checkpoint
+
+    @property
     def checkpoint_ready(self) -> bool:
-        return (
-            self.spec.checkpoint is not None
-            and self.checkpoint_version is not None
-            and (self.artifacts / self.spec.checkpoint).is_file()
-        )
+        path = self.checkpoint_path
+        return self.checkpoint_version is not None and path is not None and path.is_file()
+
+    @property
+    def budget_spec(self) -> Experiment:
+        """Reserve a transfer and one poll without lowering the trainer's save window."""
+        sync = self.checkpoint_sync
+        if not sync and self.previous:
+            sync = self.previous[-1].checkpoint_sync
+        if not sync or not sync.bytes_per_second:
+            return self.spec
+        size = self.observed_checkpoint_bytes or sync.bytes
+        minutes = (size / sync.bytes_per_second + self.spec.poll_seconds) / 60
+        if minutes <= self.spec.save_minutes:
+            return self.spec
+        return self.spec.model_copy(update={"save_minutes": minutes})
 
     def save(self) -> None:
         self.updated_at = timestamp()
@@ -378,6 +423,16 @@ class Run(BaseModel):
                 raise Problem(
                     "run_exists", f"Inspect the existing run with colabmgr job {spec.id}."
                 ) from exc
+            if spec.checkpoint_dir:
+                try:
+                    (Path(spec.checkpoint_dir) / spec.id).mkdir(mode=0o700)
+                except OSError as exc:
+                    run.folder.rmdir()
+                    raise Problem(
+                        "checkpoint_dir_unavailable",
+                        "Cannot create a new run directory in checkpoint_dir. Check the mount "
+                        "and choose an unused experiment ID.",
+                    ) from exc
             run.artifacts.mkdir()
             if thread:
                 # Keep the chat address out of the job JSON and remote input bundle.
