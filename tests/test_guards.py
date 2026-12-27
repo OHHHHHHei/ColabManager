@@ -140,7 +140,10 @@ def test_broken_receipt_channel_still_obeys_stop_deadline(run: Run, api: Mock) -
     api.release.assert_called_once_with("managed")
 
 
-def test_stall_allows_cooperative_save_before_release(run: Run, api: Mock) -> None:
+@pytest.mark.parametrize("mode", ["off", "alerts", "all"])
+def test_stall_allows_cooperative_save_before_release(run: Run, api: Mock, mode: str) -> None:
+    agent.configure(run, mode)
+
     def download(name: str, path: Path) -> None:
         if name == remote.RECEIPT:
             path.write_text(json.dumps(receipt(code=75 if api.vm.upload.called else None)))
@@ -154,7 +157,12 @@ def test_stall_allows_cooperative_save_before_release(run: Run, api: Mock) -> No
     assert result.phase == "paused" and result.released
     assert result.pause_reason == "stalled" and result.error is None
     assert (run.artifacts / "checkpoint.json").is_file()
-    assert result.warning_notification == result.notification == "queued"
+    assert result.warning == "progress_stalled"
+    assert (
+        result.warning_notification == result.notification == (None if mode == "off" else "queued")
+    )
+    assert agent.subprocess.run.call_count == (0 if mode == "off" else 2)
+    api.release.assert_called_once_with("managed")
 
 
 def test_clock_is_reset_by_real_steps_and_retained_across_restart(run: Run, api: Mock) -> None:

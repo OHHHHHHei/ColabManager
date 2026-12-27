@@ -22,11 +22,11 @@ colabmgr status --json
 
 ## 指定 GPU 和排队
 
-用 `--gpu G4` 只等 G4。如果实验在两种卡上都能跑，用 `--gpu G4,A100` 按这个顺序尝试。拿到卡后监控器会直接上传文件并启动训练。以下命令假设你已经准备好 `train.json`，在 Codex 外运行时省略 `--notify`。
+用 `--gpu G4` 只等 G4。如果实验在两种卡上都能跑，用 `--gpu G4,A100` 按这个顺序尝试。拿到卡后监控器会直接上传文件并启动训练。以下命令假设你已经准备好 `train.json`。
 
 ```sh
 colabmgr validate train.json --gpu G4,A100 --wait 2h --json
-colabmgr submit train.json --account research --gpu G4,A100 --wait 2h --notify --json
+colabmgr submit train.json --account research --gpu G4,A100 --wait 2h --no-notify --json
 colabmgr queue --account research --json
 ```
 
@@ -34,7 +34,26 @@ GPU 默认最多等 6 小时，CPU 默认不等待。用 `--wait 0` 只试一轮
 
 用 `colabmgr cancel ID --json` 取消等待，再看 `job ID` 确认结果。如果申请还在途中，监控器会先确认结果，释放迟到的专属实例。已开始训练的任务仍用 `pause` 请求保存。
 
-临时缺卡后依次等待 2、5、10、15 分钟，之后每 15 分钟再试。服务端要求更长冷却时间时按其要求等待。权限或额度受限时停止。申请结果无法核实时保留 `allocation_unknown`，由 Agent 检查。启用 `--notify` 会在训练启动、等待超时或失败时通知原会话。详情见[队列说明](docs/experiments.md#gpu-queue)。
+临时缺卡后依次等待 2、5、10、15 分钟，之后每 15 分钟再试。服务端要求更长冷却时间时按其要求等待。权限或额度受限时停止。申请结果无法核实时保留 `allocation_unknown`，由 Agent 检查。详情见[队列说明](docs/experiments.md#gpu-queue)。
+
+## 让 Agent 按任务选择通知
+
+Agent 已在后台跟进时，默认静默，通过 `colabmgr job ID --json` 查看进度、预警和断点状态。监控器照常排队、保存断点和释放实例。静默模式不会唤醒 Agent，预算暂停后的跨账号续训仍需要 Agent 主动检查并接手。
+
+| 提交选项 | 模式 | 发到 Codex 会话的消息 |
+|---|---|---|
+| 省略或 `--no-notify` | `off` | 不发消息 |
+| `--notify-alerts` | `alerts` | 预警、暂停、超时、失败 |
+| `--notify` | `all` | 上述消息和 GPU 开跑通知 |
+
+运行中可以随时调整，监控器和训练进程继续运行。设置对同一实验的所有并发请求和断点续训生效。
+
+```sh
+colabmgr notifications ID --json
+colabmgr notifications ID off --json
+```
+
+把 `off` 换成 `alerts` 或 `all` 即可恢复相应通知。首次启用消息时需要在 Codex 会话里操作。已进入消息队列的通知无法撤回。
 
 ## 多个账号同时申请，先拿到卡的开跑
 
@@ -53,10 +72,10 @@ colabmgr submit train.json --race research second third --gpu A100 --wait 2h --j
 在 Codex 会话里用自己的账号别名提交[小型 PyTorch 训练](examples/linear.py)。示例会创建真实的 CPU 实例，可能消耗计算额度。
 
 ```sh
-colabmgr submit examples/linear.json --account research --alternates second third --notify --json
+colabmgr submit examples/linear.json --account research --alternates second third --notify-alerts --json
 ```
 
-监控器根据账号消耗速度、预留额度 `reserve_cu` 和保存时间 `save_minutes` 决定何时请求保存。训练脚本保存状态并退出后，监控器取回断点、释放实例，再通过 `codex queue` 把消息送回提交时的会话。消息入队后，Agent 在该会话可处理消息时接手。也可以省略 `--notify`，由其他 Agent 直接调用 CLI。
+监控器根据账号消耗速度、预留额度 `reserve_cu` 和保存时间 `save_minutes` 决定何时请求保存。训练脚本保存状态并退出后，监控器取回断点、释放实例，再通过 `codex queue` 把消息送回提交时的会话。消息入队后，Agent 在该会话可处理消息时接手。已在后台跟进的 Agent 可以省略通知选项，直接检查任务状态。
 
 短任务在预算充足时会直接完成。想试一次主动暂停，可以在训练期间运行 `colabmgr pause linear-demo --json`。等 `job` 显示 `paused` 后，先查看计划。以下假设 `second` 的状态为 `ready`。
 
@@ -82,7 +101,7 @@ colabmgr resume linear-demo --account second --json
 | 退出后缺少必要产物或同步持续失败 | 最多尝试同步 3 次，保留已取回的文件，标记失败并释放实例。未取回的远端文件可能丢失 |
 | 实例释放未确认 | 记录告警，继续检查和重试。只有确认实例消失才标记 `released` |
 
-新版本的默认值也适用于未填写这些字段的清单。长步骤或大断点训练请提前调整。单账号任务也可以加 `--notify`，让 Codex 在异常时收到预警和最终结果。控制机需要保持在线才能执行轮询、文件同步和释放。
+新版本的默认值也适用于未填写这些字段的清单。长步骤或大断点训练请提前调整。单账号任务也可以加 `--notify-alerts`，让 Codex 在异常时收到预警和处理结果。控制机需要保持在线才能执行轮询、文件同步和释放。
 
 ## 常用命令
 

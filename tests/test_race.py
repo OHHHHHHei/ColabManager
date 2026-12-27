@@ -98,6 +98,18 @@ def test_cancel_queued_race_without_network(accounts: dict) -> None:
     assert all(not api.mock_calls for api in accounts.values())
 
 
+def test_muting_job_covers_outstanding_account_requests(accounts: dict) -> None:
+    run = prepare(thread="test")
+    requests = list(run.queue_entries())
+    agent.configure(run, "off")
+    for entry in requests:
+        agent.warn(entry, "release_pending")
+    agent._send.assert_not_called()
+    assert all(
+        row["warning"] == "release_pending" for row in status.queue_info(run)["requests"].values()
+    )
+
+
 def test_busy_and_unfunded_accounts_are_not_used(accounts: dict) -> None:
     Run.prepare(EXAMPLE, "alpha", "existing")
     accounts["beta"].usage.return_value.balance_cu = 0

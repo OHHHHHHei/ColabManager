@@ -50,15 +50,27 @@ The example counts to 16, writes a checkpoint and a result, then releases its ru
 
 ## Wait for a GPU
 
-Use `--gpu G4` for a strict request. If both models suit the experiment, use `--gpu G4,A100` to try them in that order. With your own manifest, run the following commands in Codex. Omit `--notify` outside a Codex conversation.
+Use `--gpu G4` for a strict request. If both models suit the experiment, use `--gpu G4,A100` to try them in that order. Use your own manifest for the following commands.
 
 ```sh
 colabmgr validate train.json --gpu G4,A100 --wait 2h --json
-colabmgr submit train.json --account research --gpu G4,A100 --wait 2h --notify --json
+colabmgr submit train.json --account research --gpu G4,A100 --wait 2h --no-notify --json
 colabmgr queue --account research --json
 ```
 
 The [local queue](docs/experiments.md#gpu-queue) serves one job at a time per account. The wait limit defaults to six hours for GPUs and zero for CPU. Use `--wait 0` for a single round. A successful allocation starts training automatically. Use `colabmgr cancel ID --json` to withdraw a waiting request. Check `job ID` for confirmation, especially if an allocation was already in flight.
+
+## Choose chat notifications
+
+If an agent is already checking `colabmgr job ID --json`, keep the default silent mode. The monitor still tracks progress, saves checkpoints and releases the runtime.
+
+| Submit option | Mode | Codex messages |
+|---|---|---|
+| `--no-notify` or omitted | `off` | None |
+| `--notify-alerts` | `alerts` | Warnings, pauses, timeouts and failures |
+| `--notify` | `all` | Alerts plus GPU launch notices |
+
+Run `colabmgr notifications ID --json` to read the mode. Use `colabmgr notifications ID off --json` to mute a live job. Replace `off` with `alerts` or `all` to enable delivery. The same setting applies to every account in the race and follows the job through a checkpoint resume. See [notification details](docs/experiments.md#chat-notifications).
 
 ## First available GPU across accounts
 
@@ -75,7 +87,7 @@ Each free, eligible account requests an A100 concurrently. The first matching as
 For a project with three authorized, funded accounts, run the [PyTorch CPU example](examples/linear.py) from a Codex conversation. Replace the aliases with your own. This creates a real runtime.
 
 ```sh
-colabmgr submit examples/linear.json --account research --alternates second third --notify --json
+colabmgr submit examples/linear.json --account research --alternates second third --notify-alerts --json
 ```
 
 At the project's budget threshold the trainer saves, the monitor retrieves the checkpoint and releases the VM, and Codex receives a queued notice. A short run with ample budget will simply finish. To try a cooperative pause yourself, run `colabmgr pause linear-demo --json` while training.
