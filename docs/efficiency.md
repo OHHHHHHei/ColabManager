@@ -22,7 +22,7 @@ Both commands are read-only and work offline. Choose run IDs or a batch. The usu
 | `estimated_cu` | Mean sampled CU per hour × observed runtime seconds ÷ 3,600. This is a planning estimate. Google determines the actual debit. |
 | `runtime_seconds` | From assignment (`staging`) to confirmed release, including file transfers and setup. An active or lost session stops at its last observed usage sample. |
 | `queue_seconds` | Time in the local queue through allocation or cancellation. Concurrent requests count once. Waiting jobs include elapsed time so far. |
-| `training_seconds` | Elapsed time between advancing trainer reports in the same phase. Startup, restore and validation reports are excluded. |
+| `training_seconds` | Difference between the first and last advancing training reports in the same phase. If the trainer's clock includes validation or saving between those reports, that time counts too. |
 | `interruption_rate` | Unexpected instance losses divided by finished Colab training sessions. A budget pause or manual save counts as a finished session without a loss. |
 
 Use `*_samples` alongside `sessions` to check coverage. Totals sum the sessions that have evidence for each quantity. A missing subtotal is `null`. For example, if `estimated_cu_samples` is 2 for three sessions, the estimate covers two sessions. Individual rows explain uncertainty with `single_sample`, `sample_mean`, `last_observation`, `shared_account`, `rate_unknown` or `duration_unknown`.
@@ -38,7 +38,7 @@ Emit [GPUOps progress](https://github.com/OHHHHHHei/GPUOps/blob/main/docs/PROGRE
 Each group reports the median of the observed session values, sample counts and the minimum-to-maximum range for multiple samples.
 
 - `seconds_per_1k_steps` measures elapsed training seconds × 1,000 ÷ observed steps.
-- `cu_per_1k_steps` applies that session's sampled hourly rate to those training seconds. It excludes setup and transfer overhead.
+- `cu_per_1k_steps` applies that session's sampled hourly rate to those training seconds. Setup and transfers outside that interval are excluded.
 
 Missing observations stay `null`. A single sample can guide a choice but says little about variability.
 
