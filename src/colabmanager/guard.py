@@ -15,7 +15,7 @@ def observe(run: Run, receipt: dict[str, Any]) -> None:
     """Wall-clock heartbeats alone do not establish that a training step advanced."""
     log = receipt["log"]
     tail = run.folder / "tail.log"
-    version = receipt["checkpoint_version"]
+    version = receipt.get("checkpoint_version")
     samples = list(reports(log))
     sample = progress(samples)
     if sample:
