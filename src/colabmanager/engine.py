@@ -13,7 +13,7 @@ from contextlib import contextmanager
 from importlib.resources import files
 from typing import Any
 
-from . import agent, gpuops, guard, race, scheduler
+from . import agent, followup, gpuops, guard, race, scheduler
 from .colab import Colab, Instance
 from .jobs import TERMINAL, WAITING, Experiment, Run, run_dir
 from .local import Problem, problem, timestamp
@@ -249,6 +249,7 @@ def watch(run_id: str) -> Run:
             subprocess.Popen(["/usr/bin/caffeinate", "-i", "-w", str(os.getpid())])
         result = monitor(run)
         agent.notify(result)
+        followup.dispatch(result)
         return result
 
 
@@ -261,7 +262,9 @@ def cancel(run_id: str) -> Run:
     try:
         with locked_run(run_id) as current:
             if current.phase in WAITING or current.phase == "allocating":
-                return monitor(current)
+                result = monitor(current)
+                followup.dispatch(result)
+                return result
             return current
     except Problem as exc:
         if exc.code != "already_watching":

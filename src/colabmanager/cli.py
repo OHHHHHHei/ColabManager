@@ -18,6 +18,7 @@ from . import (
     batches,
     diagnostics,
     engine,
+    followup,
     gpuops,
     handoff,
     logs,
@@ -208,7 +209,7 @@ def run_command(args: argparse.Namespace) -> dict[str, object]:
     if args.command == "notifications":
         run = Run.load(args.id)
         if args.mode:
-            agent.configure(run, args.mode)
+            followup.configure_notifications(run, args.mode)
         return {"ok": True, "id": run.spec.id, "notification_mode": agent.notification_mode(run)}
     if args.command == "cancel":
         run = engine.cancel(args.id)
@@ -340,6 +341,7 @@ def parser() -> argparse.ArgumentParser:
     cli.add_argument("--version", action="version", version=version("colabmanager"))
     commands = cli.add_subparsers(required=True, dest="command")
     batch_parser(commands.add_parser("batch", help="Submit or inspect a group of experiments"))
+    followup.add_parser(commands.add_parser("followup", help="Share or transfer follow-up work"))
     overview = commands.add_parser("status", help="Inspect accounts without allocating a runtime")
     overview.add_argument("--account")
     overview.add_argument("--with-lab", action="store_true")
