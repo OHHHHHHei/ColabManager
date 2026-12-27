@@ -130,6 +130,7 @@ def collect(run: Run, vm: Instance, receipt: dict[str, Any]) -> None:
 
 def released(run: Run, *, lost: bool = False) -> None:
     run.released = True
+    run.measurements.lost = lost
     run.save_in_minutes = None
     if run.failure in {"cancelled", "wait_timeout"}:
         run.phase = "cancelled" if run.failure == "cancelled" else "timed_out"

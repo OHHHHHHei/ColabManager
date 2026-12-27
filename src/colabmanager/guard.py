@@ -7,7 +7,7 @@ from . import agent
 from .colab import Colab, Instance
 from .jobs import Run
 from .local import problem
-from .progress import PREFIX, progress
+from .progress import progress, reports
 from .remote import STOP
 
 
@@ -15,14 +15,12 @@ def observe(run: Run, receipt: dict[str, Any]) -> None:
     """Wall-clock heartbeats alone do not establish that a training step advanced."""
     log = receipt["log"]
     tail = run.folder / "tail.log"
-    sample = progress(log)
+    samples = list(reports(log))
+    sample = progress(samples)
     if sample:
         if run.first_progress is None:
-            # One poll can already contain several steps since the trainer started.
-            for line in log.splitlines():
-                if line.startswith(PREFIX) and (first := progress(line)):
-                    run.first_progress = first
-                    break
+            run.first_progress = progress(samples[:1])
+        run.measurements.observe_training(samples)
         previous = run.progress or {}
         prior = previous.get("current")
         advanced = (
@@ -44,6 +42,7 @@ def observe(run: Run, receipt: dict[str, Any]) -> None:
 def sample_budget(run: Run, api: Colab) -> None:
     try:
         run.usage = api.usage()
+        run.measurements.observe_usage(run.usage)
         run.save_in_minutes = run.spec.save_in(run.usage)
     except Exception as exc:
         run.usage = None
