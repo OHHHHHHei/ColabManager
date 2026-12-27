@@ -9,6 +9,7 @@ Start with [cpu.json](../examples/cpu.json) and [counter.py](../examples/counter
 | Field | Meaning |
 |---|---|
 | `id` | Unique local run ID. Use 1–64 lowercase letters, digits, dots, underscores or hyphens. Start with a letter or digit. |
+| `project` | Optional project label, 1–96 characters. Defaults to `colabmanager`. The GPUOps handoff preserves it. |
 | `script`, `args` | Python entry point and optional string arguments. The controller invokes an argument vector without a shell. |
 | `hardware` | CPU by default. GPU choices in this release are T4, L4, G4, A100 and H100, subject to the selected account and capacity. |
 | `fallback_gpus` | Optional ordered list of additional acceptable GPUs, for example `["A100", "L4"]` after a primary G4. |
@@ -94,6 +95,50 @@ After process exit, the controller makes up to three final sync attempts. Missin
 
 The monitor records the first warning per session in `warning` for stalled progress, repeated monitoring errors or an unconfirmed release. Delivery is recorded separately in `warning_notification`. The final pause or failure notice has its own `notification` field.
 
+## Read-only observation
+
+Use these commands on the controller that submitted the experiment. They share the existing records and do not submit work, change notification settings, release runtimes or start monitors.
+
+```sh
+colabmgr inbox --since 7d --json
+colabmgr job run-a --brief --json
+colabmgr wait run-a run-b --until action --timeout 30m --json
+colabmgr history --project speech --status paused --json
+```
+
+`inbox` returns rows owned by an agent or user. It recomputes the list on each read, so historical failures can appear again. Manual pauses stay out of the inbox. Use `inbox --with-lab` to include GPUOps checks. Both `history` and `inbox` accept filters for `--account` (including previous sessions and race participants), `--project`, `--status` (the saved local phase) and `--since` (time since the local update, in seconds or with s, m, h, d suffixes). These filters apply before any lab lookup.
+
+`job --brief` returns a single row. The full `job` adds the run, queue and artifact location. `job.ok` describes the query. Read `status` for the trainer outcome and `cleanup` for the Colab resources. Cleanup can be `none`, `active`, `pending`, `released` or `unknown`. A winner can succeed with an unresolved request elsewhere. `checkpoint_ready` means the recorded checkpoint was downloaded and the local file exists.
+
+| `next_action` | How to respond |
+|---|---|
+| `wait` | The monitor or GPUOps is responsible. For a queued retry, `next_attempt_at` is a Unix timestamp. |
+| `plan` | Run `colabmgr plan ID --json` to check authorized destinations and current budgets. The brief only checks local prerequisites. |
+| `watch` | Recheck the original job and reattach the monitor. The observer allows ten seconds for startup and checks the monitor lock, including during long backoffs. |
+| `inspect_allocation`, `inspect_release` | Check `uncertain_accounts` or `releasing_accounts` and the full queue details. Aliases in `missing_request_ids` have insufficient evidence for an ownership lookup. |
+| `inspect_queue`, `inspect_checkpoint`, `inspect_failure` | Inspect the reason, full job and available files before deciding how to proceed. |
+| `inspect_lab` | Check GPUOps connectivity and the original lab ID. A previous observation may be stale. |
+| `reauth`, `unlock_keyring` | Ask the user to sign in for `reauth_accounts` or unlock the local keyring. |
+| `none` | No intervention is due. Respect a requested pause. |
+
+`wait` returns `jobs` in first-input order plus `all_terminal` and `pending_run_ids`. By default, `--until action` returns when an agent or user needs to act, or after the whole group finishes. Use `--until terminal` when other agents are handling interventions. A released pause ends the current session. A pending release keeps the job open. Unknown allocations require inspection even when the trainer has finished.
+
+| Exit | Meaning |
+|---|---|
+| 0 | The condition was met, including a pause or an action on a running job. Check the returned rows. |
+| 1 | An unsuccessful terminal outcome, an observation error, or an invalid request. A queue expiry appears as `timed_out`. |
+| 124 | The observer reached `--timeout`. Continue with the original IDs or just the pending ones. |
+
+Omitting `--timeout` allows an indefinite wait. Use `--timeout 0` for one local snapshot. Interrupting a reader leaves the monitor and other readers alone. The queue deadline comes from `submit --wait`.
+
+For accepted lab jobs, `wait` uses the installed `gpuops wait` CLI in batches by server. Keep the original Colab ID. `lab_run_id` identifies the remote job and `colab_progress` is the last Colab sample. Lab status can remain `lab_submitted` when the wait ends before a remote reply. An `observation_error` preserves the last known status in the current wait and leaves that ID pending.
+
+### Incremental logs
+
+Start with `colabmgr logs ID --tail-bytes 4096 --json`. Pass the returned `next_offset` as `--offset N` on the next Colab read. This gives the newest available bytes after the offset. `returned_bytes` counts the UTF-8 bytes returned. If the requested range exceeds the retained tail or your byte limit, `truncated` is true and the cursor still advances to the end.
+
+Colab retains up to 64 KiB. Offsets start at zero for each Colab session. Older supervisors lack an absolute cursor, so offsets are relative to their current tail. GPUOps accepts `--tail-bytes` up to 1 MiB. After a handoff, use `--colab` to read the original log with offsets.
+
 ## Chat notifications
 
 Choose one mode per experiment. With no flag or `--no-notify`, the monitor stays silent (`off`). A background agent can check `job ID --json`, including warnings, progress, pause reason and release status. If that agent will stop checking, `--notify-alerts` (`alerts`) can prompt a Codex follow-up on a warning, pause, timeout or failure. The existing `--notify` flag (`all`) also reports GPU launches and CPU launches with a wait limit. Successful completion and cancellation stay silent in every mode.
@@ -120,9 +165,9 @@ The monitor uses the same `codex queue` transport as GPUOps. The private thread 
 1. Install [GPUOps](https://github.com/OHHHHHHei/GPUOps) on the same controller, configure an SSH alias with noninteractive access and register the server. Check `gpuops server list --json` and `gpuops status --json`.
 2. Copy [lab.json](../examples/lab.json) and the example script to your project. Replace `lab.host` with a registered ID and `lab.directory` with a writable absolute parent directory. Use `lab.python` for a prepared Python interpreter and `lab.resume_flag` for the trainer's resume option.
 3. Select `lab.gpu_count` (default 1), `lab.memory_mib` (per GPU) and `lab.exclusive` (default true). Shared jobs require a positive memory budget. The sample is a CPU counter. For real training request the expected peak memory. The sample's short timer deliberately triggers a handoff.
-4. Run `colabmgr submit lab.json --account research --json`. Check `colabmgr job counter-resume --json` until the top-level status is terminal.
+4. Run `colabmgr submit lab.json --account research --json`. Follow it with `colabmgr wait counter-resume --timeout 30m --json`.
 
-Without alternates, a configured lab handoff starts automatically after a confirmed pause, checkpoint transfer and release. With alternates, the agent requests the lab through `resume --lab`. Both use SSH and SCP to stage the script, inputs and checkpoint in `<lab.directory>/<id>`. Use a fresh ID for each experiment. GPUOps receives a `gpuops/v1` manifest with a stable run ID ending in `.lab1`. GPUOps schedules the job, manages logs and selects physical GPUs. Lab outputs remain in the remote working directory. No Google login or SSH private key is copied to the VM.
+Without alternates, a configured lab handoff can start automatically after a budget, timer or trainer pause, checkpoint transfer and release. Manual and stalled pauses stay paused. With alternates, the agent requests the lab through `resume --lab`. Both use SSH and SCP to stage the script, inputs and checkpoint in `<lab.directory>/<id>`. Use a fresh ID for each experiment. GPUOps receives a `gpuops/v1` manifest with a stable run ID ending in `.lab1`. GPUOps schedules the job, manages logs and selects physical GPUs. Lab outputs remain in the remote working directory. No Google login or SSH private key is copied to the VM.
 
 `run.phase = lab_submitted` records acceptance by the GPUOps queue. The top-level `status` of `job` reflects the live GPUOps job. Use `logs ID --colab` to read the original counter or `logs ID` to read the lab execution. Use the GPUOps follow-up interface with the returned server and lab run ID for chat notifications.
 

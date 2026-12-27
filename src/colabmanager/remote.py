@@ -10,6 +10,7 @@ from pathlib import Path
 RECEIPT = "colabmgr-receipt.json"
 STOP = "colabmgr-save"
 LOG = "colabmgr-output.log"
+LOG_TAIL_BYTES = 65536
 
 
 def supervise(
@@ -59,8 +60,10 @@ def supervise(
                 process.kill()
                 code = process.wait()
         with log.open("rb") as output:
-            output.seek(max(0, log.stat().st_size - 65536))
-            tail = output.read().decode("utf-8", errors="replace")
+            size = output.seek(0, os.SEEK_END)
+            length = min(size, LOG_TAIL_BYTES)
+            output.seek(size - length)
+            tail = output.read(length).decode("utf-8", errors="replace")
         saved = None
         if path and path.is_file():
             version = path.stat().st_mtime_ns
@@ -72,6 +75,7 @@ def supervise(
             "forced": forced,
             "checkpoint_version": saved,
             "log": tail,
+            "log_bytes": size,
             "timestamp": time.time(),
         }
         partial = receipt.with_suffix(".tmp")

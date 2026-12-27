@@ -41,12 +41,29 @@ This step creates a real Colab runtime and may consume compute units.
 ```sh
 colabmgr validate examples/cpu.json --json
 colabmgr submit examples/cpu.json --account research --json
+colabmgr wait counter-demo --timeout 5m --json
 colabmgr job counter-demo --json
 colabmgr logs counter-demo --json
 colabmgr history --json
 ```
 
 The example counts to 16, writes a checkpoint and a result, then releases its runtime. Find downloaded files at the `artifacts` path returned by `job`. Use a fresh `--run-id` for an intentional repeat. A queued response means the local monitor has been launched. See `job` for the actual allocation and execution status.
+
+## Follow experiments across sessions
+
+Use the same controller directory from Codex, Claude Code or Antigravity. A new session can find work that needs attention without knowing a run ID.
+
+```sh
+colabmgr inbox --json
+colabmgr wait run-a run-b --until action --timeout 30m --json
+colabmgr job run-a --brief --json
+colabmgr logs run-a --tail-bytes 4096 --json
+colabmgr history --project speech --since 7d --status paused --json
+```
+
+Multiple readers can wait on one monitor. By default, `wait` returns when a job needs intervention or the group finishes. Exit 124 means the observer timed out. Keep the original IDs and check `pending_run_ids`. Ending a wait leaves training and monitoring running. Lab jobs are followed through GPUOps using their original Colab IDs. Use `inbox --with-lab` to include live lab checks.
+
+Read `status`, `cleanup`, `next_action` and `actor` together. A successful trainer can still have an unverified allocation on another account. The [observation guide](docs/experiments.md#read-only-observation) covers the JSON fields, exit codes and log offsets.
 
 ## Wait for a GPU
 
@@ -62,7 +79,7 @@ The [local queue](docs/experiments.md#gpu-queue) serves one job at a time per ac
 
 ## Choose chat notifications
 
-If an agent is already checking `colabmgr job ID --json`, keep the default silent mode. The monitor still tracks progress, saves checkpoints and releases the runtime.
+When the host can wake the agent as a background `wait` exits, keep the default silent mode. The monitor still tracks progress, saves checkpoints and releases the runtime.
 
 | Submit option | Mode | Codex messages |
 |---|---|---|
@@ -107,7 +124,7 @@ The monitor requests a save after 30 minutes without observable progress. The tr
 
 ## How unattended runs work
 
-One local monitor per active experiment tracks a remote execution receipt and periodically copies completed checkpoints. The trainer responds to a save request at a safe step. After it exits and the required artifacts are copied, the monitor releases its own runtime. Without `--alternates`, a configured lab target still receives a paused job directly through SSH and GPUOps.
+One local monitor per active experiment tracks a remote execution receipt and periodically copies completed checkpoints. The trainer responds to a save request at a safe step. After it exits and the required artifacts are copied, the monitor releases its own runtime. Without `--alternates`, a configured lab can receive an eligible budget or timer pause directly. A manual pause stays paused.
 
 Keep the controller online. Sleep interrupts monitoring, transfers and handoff. Colab can reclaim runtimes. Use [the trainer contract](docs/experiments.md) for checkpoint support, cost controls, recovery and a complete handoff example. The optional [Codex skill](skills/colab-manager/SKILL.md) can be installed by copying its directory into `~/.codex/skills/`.
 

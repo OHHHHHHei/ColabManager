@@ -5,7 +5,7 @@ from contextlib import closing
 
 from pydantic import BaseModel
 
-from .colab import Colab
+from .colab import Colab, Usage
 from .jobs import Experiment, Run, SessionSummary, reservations, reserve_account, runs
 from .local import Problem, problem
 from .remote import STOP
@@ -39,8 +39,8 @@ def inspect(alias: str, spec: Experiment, rate: float) -> Candidate:
     )
 
 
-def plan(run: Run) -> Plan:
-    """A depleted source can only hand off a saved budget pause to the lab."""
+def check_source(run: Run) -> Usage:
+    """Check local prerequisites without contacting any destination."""
     depleted = run.usage is not None and run.usage.balance_cu <= 0
     lost_on_budget = (
         run.phase == "lost"
@@ -50,24 +50,25 @@ def plan(run: Run) -> Plan:
     )
     if not run.released or not run.alternates or (run.phase != "paused" and not lost_on_budget):
         raise Problem("not_ready", "Expected a released pause with configured alternates.")
-    checkpoint = run.spec.checkpoint
-    if (
-        not checkpoint
-        or run.checkpoint_version is None
-        or not (run.artifacts / checkpoint).is_file()
-    ):
+    if not run.checkpoint_ready:
         raise Problem("checkpoint_missing", "No downloaded checkpoint to resume.")
     if not run.usage or run.pause_reason not in {"budget", "requested"}:
         raise Problem("not_transferable", "Check the pause reason and source account budget.")
 
-    rate = run.usage.cu_per_hour
-    minimum = run.spec.minimum_balance(rate)
-    if depleted:
-        if run.spec.lab and run.pause_reason == "budget":
-            return Plan(candidates=[], minimum_balance_cu=minimum, lab_host=run.spec.lab.host)
+    if depleted and not (run.spec.lab and run.pause_reason == "budget"):
         raise Problem(
             "not_transferable", "A depleted source requires a configured budget handoff to a lab."
         )
+    return run.usage
+
+
+def plan(run: Run) -> Plan:
+    """A depleted source can only hand off a saved budget pause to the lab."""
+    source = check_source(run)
+    rate = source.cu_per_hour
+    minimum = run.spec.minimum_balance(rate)
+    if source.balance_cu <= 0 and run.spec.lab:
+        return Plan(candidates=[], minimum_balance_cu=minimum, lab_host=run.spec.lab.host)
 
     used = {session.account for session in run.previous}
     used.add(run.account)

@@ -1,59 +1,50 @@
 ---
 name: colab-manager
-description: Inspect Colab accounts, queue a GPU job or request the first available GPU across authorized accounts, and monitor silently or select Codex alerts per job. Resume authorized work on a funded Colab account or the configured GPUOps lab.
+description: Manage Google Colab accounts, queue GPU experiments, follow silent runs across agent sessions, and resume authorized checkpoints on Colab or a GPUOps lab.
 ---
 
 # Colab experiments
 
-Use `colabmgr status --json` from the controller. Add `--with-lab` for GPUOps. Read each account's errors before interpreting missing data. Check `reserved_by` for an existing local experiment and `instances` for live allocations. Handle `account_busy` by inspecting the owner and leaving its work alone. GPU eligibility is separate from actual availability. Budget minutes use account-wide consumption.
+Use `colabmgr` on the controller. Keep the same experiment ID across waits, monitor restarts and checkpoint handoffs.
 
-Select the account authorized for the project. Never rotate accounts to bypass a limit. For an unregistered or revoked account, let the user run `colabmgr account add ALIAS` or `colabmgr account login ALIAS` in a local terminal. Never ask for a code or keyring contents in chat.
+## Pick up existing work
 
-Prepare a JSON file next to the Python script. Minimal fields are `id`, `script` and optional `hardware` (defaults to CPU). Use `args`, `inputs`, `outputs` and `checkpoint` for explicit flat files. Read the [experiment guide](https://github.com/OHHHHHHei/ColabManager/blob/main/docs/experiments.md) for budgets and lab handoff.
+- Without an ID, start with `colabmgr inbox --json`. Use `--with-lab` to check accepted GPUOps jobs too. This view derives tasks from local records, including old failures. Check relevance to the user's project before acting. For normal active or completed jobs use `colabmgr history --since 7d --json`. Both accept `--account`, `--project`, `--since` and `--status` (local phase).
+- With an ID, read `colabmgr job ID --brief --json`. Use `job ID --json` for the full run, queue, warnings, artifact directory and any live lab details. A successful query can describe a failed trainer. Read `status`, `cleanup`, `reason`, `next_action`, `actor` and `needs_user`.
+- Follow one or several experiments with `colabmgr wait ID1 ID2 --until action --timeout 30m --json`. Run it in the background when the harness resumes the conversation on command exit. It returns when an agent or user needs to act or all jobs settle. Multiple readers can share the monitor. Use `--until terminal` to wait for the entire group when someone else is handling interventions.
+- Read every `jobs[]` row on any exit. Exit 124 ends only this wait. Continue with the same IDs or `pending_run_ids`. A queue expiry is `status=timed_out`. Interrupting the wait leaves the monitor and training in place. A handoff in `lab_submitted` is accepted by GPUOps and can still be queued. Keep waiting with the original Colab ID. On `observation_error`, the status may be stale. Check GPUOps connectivity and the original job before retrying the read.
+- Read bounded output with `colabmgr logs ID --tail-bytes 4096 --json`. On Colab pass the returned `next_offset` to `--offset N` next time. A truncated tail may skip bytes. Reset the offset after switching sessions. GPUOps supports tail reads. Use `--colab` for the original log.
 
-For unattended training, use a framework callback to publish a complete checkpoint at the path in `COLABMGR_CHECKPOINT`. Check for file existence at `COLABMGR_STOP` after each safe step. On request save, then exit 75. Emit cumulative `GPUOPS_PROGRESS` records. Configure a named, prepared GPUOps host only within the user's scope.
+## Decide what to do
 
-- Validate with `colabmgr validate FILE --json`. Submit once with `colabmgr submit FILE --account ALIAS --json` and choose chat delivery as described below. A queued response is local acceptance. Keep the ID.
-- Read `colabmgr job ID --json` and `colabmgr logs ID --json`. For a lab handoff, use top-level `status` and `lab.job`. Use the returned server and run ID for GPUOps follow-ups. `logs ID --colab --json` reads the original Colab tail.
-- `colabmgr pause ID --json` requests a cooperative save. Without alternates it can start an existing lab handoff. If the controller stopped, reattach with `colabmgr watch ID --json`. An uncertain allocation or execution calls for inspecting the original job and assignments before taking action.
-- External sessions have no managed run ID. Leave them alone. A missing log or idle indicator alone cannot establish completion.
+- For `wait`, leave the monitor in charge. For `watch`, confirm the interruption with a fresh brief and reattach once with `colabmgr watch ID --json` in a long-lived process. If already watched, return to read-only waiting.
+- For `plan`, check the saved budget pause and follow the authorized handoff below. `colabmgr pause ID --json` requests a cooperative stop. Respect a requested pause and leave it paused until asked to resume.
+- For `inspect_allocation`, check `uncertain_accounts`, full `queue.requests` and account assignments even if training succeeded. An alias in `missing_request_ids` lacks evidence of ownership. Leave unrelated or unverified instances alone. For pending cleanup check `releasing_accounts` and let a live monitor retry.
+- For other `inspect_*` actions, inspect the full job, logs and saved artifacts. A stalled trainer can be saving. A zero exit can still have missing outputs. Preserve the checkpoint and report the actual obstacle. Avoid duplicate submissions.
+- For revoked access, check `reauth_accounts` and have the user run `colabmgr account login ALIAS` locally for the affected aliases. For a new account use `colabmgr account add ALIAS`. Ask the user to unlock the system keyring if needed. Never request credentials or codes in chat.
 
-## Choose chat delivery per job
+## Submit and choose notifications
 
-Honor the user's preference. Otherwise choose the mode yourself based on who will check the job.
+Check `colabmgr status --json` for account errors, available balances, `reserved_by` and live instances. Add `--with-lab` for GPUOps. Eligibility does not guarantee GPU supply. Estimated minutes use account-wide consumption. Use only authorized accounts and respect service limits.
 
-- When you or another agent are following the job in the background, use `--no-notify` (the default). Check `colabmgr job ID --json` at the next planned check. Handle warnings and pauses directly. Keep routine polls and launch events out of chat. Report results and decisions that need the user.
-- When no agent will be checking and a warning, pause, timeout or failure needs follow-up, use `--notify-alerts` in Codex. This skips launch messages. Silent monitoring still saves and releases, but a paused job with alternates needs an agent to run `plan` and `resume`.
-- Use `--notify` when the user also wants a launch message. Outside Codex, follow the job through the JSON commands.
+Put a JSON manifest beside the script. Set `id`, `script`, and optional `project`, `hardware` (default CPU), `args`, `inputs`, `outputs` and `checkpoint`. Validate with `colabmgr validate FILE --json`. Submit once with `colabmgr submit FILE --account ALIAS --json`. Local acceptance can still mean queued.
 
-Read `notification_mode` in `job`. Change it in place with `colabmgr notifications ID off --json` when taking over background checks, or select `alerts` or `all` when follow-up needs change. Preserve explicit user preferences. Concurrent requests and resumed sessions share the setting. Changing it keeps the current monitor and training process running.
+Honor the user's chat preference. Otherwise use the default `--no-notify` when an agent can follow the wait. Silent monitoring saves and releases without waking a chat by itself. When nobody can follow and a warning, pause, timeout or failure needs attention, Codex can use `--notify-alerts`. Use `--notify` for launch notices too. Outside Codex use the JSON commands. Avoid duplicate reminders.
 
-## Waiting for a GPU
+Read `notification_mode` in the brief. Change it in place with `colabmgr notifications ID off --json` or choose `alerts` or `all`. Changes apply across concurrent requests and resumed sessions. Verify that a queued notice still matches the current account and phase.
 
-Pass `--gpu G4` for a strict request. Use `--gpu G4,A100` only when both are acceptable. Set the user's wait limit with `--wait 2h`, for example. GPU jobs default to six hours, CPU jobs to one round. Use `--wait 0` for one immediate round. The local queue includes time behind other experiments on that account.
+## GPU queue
 
-Use `colabmgr queue --json` to see positions, attempts and the next retry time. The detached monitor retries and starts training. Do not submit another copy. To withdraw a waiting or allocating job, use `colabmgr cancel ID --json` and confirm the outcome with `job`. Reattach an interrupted monitor with `watch ID`.
+Use `--gpu G4` for a strict request or `--gpu G4,A100` for ordered alternatives. The submission flag `--wait 2h` limits queue time including other jobs on that account. GPUs default to six hours, CPU to one round. Use `--wait 0` for one round. Check `colabmgr queue --json` for positions and retries. Use `colabmgr cancel ID --json` to withdraw pending requests and confirm with `job`.
 
-With `--notify`, check the run on launch or timeout. A launch notice may arrive after completion. For `timed_out`, report the last queue reason and consider authorized lab options. For `allocation_unknown`, inspect the original account's instances before acting. Neither outcome is a budget handoff.
+For the first available GPU across approved, funded accounts, submit one experiment with `colabmgr submit FILE --race ALIAS1 ALIAS2 ALIAS3 --gpu A100 --wait 2h --json`. The first match launches the trainer. Other assignments may briefly incur charges before release. Inspect `queue.winner` and `queue.requests`. Never add accounts to bypass a service restriction. Budget destinations require explicit `--alternates`.
 
-## First available GPU across accounts
+## Checkpoints and GPUOps
 
-When the user wants the first available GPU across several authorized, funded accounts, submit **one** experiment with `colabmgr submit FILE --race ALIAS1 ALIAS2 ALIAS3 --gpu A100 --wait 2h --json`. Substitute the approved aliases, model and wait limit. Each eligible account enters its own queue concurrently. Never add accounts in response to a service restriction.
+Follow the [trainer contract](https://github.com/OHHHHHHei/ColabManager/blob/main/docs/experiments.md). Publish complete checkpoints at `COLABMGR_CHECKPOINT`. Check `COLABMGR_STOP` after safe steps, save and exit 75 on request. Emit cumulative `GPUOPS_PROGRESS`. Allow enough time for silent stages and transfers. After `stall_minutes` (default 30) without progress, the controller requests a save. Use `null` for intentionally quiet trainers when appropriate. After `grace_minutes` (default 5) it can stop training and release. Three failed final sync attempts also trigger release. Unsynced files can be lost.
 
-Track the single ID with `job ID --json`. Use `queue.winner` to identify the training account. Check `queue.requests` for the other accounts. Already submitted requests can incur a brief charge before automatic release. For `allocation_unknown`, inspect that alias even if training succeeded. Reattach with `watch ID` after interruption. Use `cancel ID` to withdraw all pending requests together. Budget handoff destinations still require explicit `--alternates` and a checkpoint.
+For authorized account handoff use `colabmgr submit FILE --account A --alternates B C --json`, a CU reserve, a save window and a trainer supporting checkpoint resume. Configure a prepared lab host only within scope. The controller downloads the checkpoint and releases the VM before reporting a budget pause.
 
-## Runtime protection
-
-Before launching, account for the longest silent stage and checkpoint duration. The controller requests a save after `stall_minutes` (default 30) without progress. Set it to `null` for intentionally silent work when appropriate. After `grace_minutes` (default 5) without a trainer exit, the tool can terminate training and release the VM. Three failed final sync attempts also trigger release. Unsynced files can be lost.
-
-An early warning can arrive while the monitor is working. Inspect `job` and `logs`, preserve any saved artifacts and check `released`. Never relaunch a stalled experiment based on the warning. On `stop_timeout`, `output_missing` or `checkpoint_missing`, report the actual failure and available recovery files. A zero trainer exit alone cannot establish successful sync.
-
-## Agent handoff
-
-When the user authorizes multiple funded accounts for one experiment, include exactly those aliases at submission. Use `colabmgr submit FILE --account A --alternates B C --json`. Set the project's CU reserve, save window and optional prepared lab in the manifest. The trainer needs to accept `--resume CHECKPOINT` or its configured equivalent. The monitor retrieves the checkpoint and releases the VM before reporting a pause. Keep the original ID throughout.
-
-On a scheduled check or a ColabManager notice, read `colabmgr job ID --json`. An outdated account or phase means this decision has already passed. Do not repeat it. For a released budget pause, read `colabmgr plan ID --json` and check that the destination suits this experiment. Also check the plan if the instance was lost during a budget pause with zero balance. A depleted source can only resume locally saved state on the configured lab. Follow the user's existing authorization without waiting for another confirmation.
-
-- Resume on a ready account, normally `recommended_account`, with `colabmgr resume ID --account ALIAS --json`. Check the job and logs for restored progress.
-- Only when the plan offers `lab_host`, use `colabmgr resume ID --lab --foreground --json`. Register the accepted lab job for GPUOps follow-up in this chat.
-- If neither is offered, keep the checkpoint and report the specific obstacle. Do not treat sign-in errors, a busy account, a runtime cutoff or a service refusal as insufficient budget. Honor intentional user pauses.
+1. Run `colabmgr plan ID --json` for a released budget pause with a usable checkpoint. A depleted source, including confirmed loss during a budget pause, can offer only the configured lab.
+2. Choose a ready account, normally `recommended_account`, with `colabmgr resume ID --account ALIAS --json`. Check the restored step in the logs. If the plan offers `lab_host`, use `colabmgr resume ID --lab --foreground --json` for GPUOps acceptance. Follow either with `wait` on the same ID.
+3. If no eligible destination is offered, preserve the checkpoint and report the reason. Busy accounts, failed queries, service refusals and queue expiry have separate causes. Stay within the existing authorization.

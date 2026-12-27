@@ -2,6 +2,7 @@
 
 import json
 import subprocess
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import PurePosixPath
 from typing import Any
 
@@ -9,14 +10,14 @@ from .jobs import Run
 from .local import Problem, write_json
 
 
-def invoke(*args: str) -> dict[str, Any]:
+def invoke(*args: str, timeout: float = 100) -> dict[str, Any]:
     try:
         result = subprocess.run(
             ["gpuops", *args, "--json"],
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
-            timeout=100,
+            timeout=timeout,
             check=False,
         )
         data = json.loads(result.stdout)
@@ -39,6 +40,69 @@ def fleet() -> dict[str, Any]:
     return result
 
 
+def _wait_server(server: str, ids: list[str], timeout: float) -> dict[str, dict[str, Any]]:
+    # GPUOps needs positive whole seconds. Leave time for CLI startup and JSON output.
+    try:
+        result = invoke(
+            "wait",
+            *ids,
+            "--server",
+            server,
+            "--timeout",
+            str(max(1, int(timeout - 1))),
+            "--fail-fast",
+            timeout=timeout,
+        )
+    except Problem as exc:
+        if isinstance(exc.__cause__, subprocess.TimeoutExpired):
+            return {}
+        result = {"error_code": exc.code}
+
+    # Exit 124 and job_unsuccessful both carry useful per-job observations.
+    error = result.get("error_code")
+    if error in {"wait_timeout", "job_unsuccessful"}:
+        error = None
+    rows = {row["run_id"]: row for row in result.get("jobs", []) if row.get("server_id") == server}
+    observations = {}
+    for run_id in ids:
+        row = rows.get(run_id, {})
+        item = {key: row[key] for key in ("status", "exit_code", "failure_reason") if key in row}
+        # A transport error may accompany a last known status. Keep both, omit raw SSH text.
+        if not row or row.get("observation_error"):
+            item["observation_error"] = error or "gpuops_unavailable"
+        elif not row.get("status"):
+            item["observation_error"] = error
+        observations[run_id] = item
+    return observations
+
+
+def observe_jobs(runs: list[Run], timeout: float) -> dict[str, dict[str, Any]]:
+    """Read GPUOps jobs by local experiment ID. A short wait may yield no status yet."""
+    snapshots: dict[str, dict[str, Any]] = {}
+    groups: dict[str, list[str]] = {}
+    for run in runs:
+        host = run.spec.lab.host if run.spec.lab else None
+        item = snapshots[run.spec.id] = {
+            "server_id": host,
+            "run_id": run.lab_run_id,
+            "status": None,
+            "observation_error": None,
+        }
+        if not host or not run.lab_run_id:
+            item["observation_error"] = "lab_not_configured" if not host else "missing_run_id"
+        elif timeout > 0:
+            groups.setdefault(host, []).append(run.lab_run_id)
+    if groups:
+        with ThreadPoolExecutor(max_workers=len(groups)) as pool:
+            waits = {
+                host: pool.submit(_wait_server, host, ids, timeout) for host, ids in groups.items()
+            }
+            for item in snapshots.values():
+                if not item["observation_error"]:
+                    item.update(waits[item["server_id"]].result().get(item["run_id"], {}))
+    return snapshots
+
+
 def manifest(run: Run) -> dict[str, Any]:
     spec = run.spec
     if not spec.lab or not spec.checkpoint:
@@ -47,7 +111,7 @@ def manifest(run: Run) -> dict[str, Any]:
     return {
         "api_version": "gpuops/v1",
         "id": spec.id,
-        "project": "colabmanager",
+        "project": spec.project,
         "working_directory": str(PurePosixPath(lab.directory) / spec.id),
         "command": [lab.python, spec.script, *spec.args, lab.resume_flag, spec.checkpoint],
         "resources": {

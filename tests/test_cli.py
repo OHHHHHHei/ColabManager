@@ -253,3 +253,64 @@ def test_race_submits_one_job_and_protects_all_logins(
     assert command(monkeypatch, capsys, "account", "remove", "beta")["error"] == "active_runs"
     assert command(monkeypatch, capsys, "cancel", result["id"])["phase"] == "cancelled"
     assert not command(monkeypatch, capsys, "queue")["jobs"]
+
+
+def test_inbox_and_history_share_filters(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
+) -> None:
+    manifest = EXAMPLES / "cpu.json"
+    for i in range(5):
+        run = Run.prepare(manifest, f"account-{i}", f"run-{i}")
+        run.phase = "blocked" if i != 1 else "timed_out"
+        run.spec.project = "speech" if i != 2 else "other"
+        run.save()
+        if i == 3:
+            run.updated_at = "2020-01-01T00:00:00+00:00"
+            (run.folder / "run.json").write_text(run.model_dump_json())
+    for name in ("inbox", "history"):
+        args = (name, "--project", "speech", "--since", "7d", "--status", "blocked")
+        rows = command(monkeypatch, capsys, *args)["jobs"]
+        assert {r["id"] for r in rows} == {"run-0", "run-4"}
+        (row,) = command(monkeypatch, capsys, *args, "--account", "account-4")["jobs"]
+        assert row["id"] == "run-4" and row["project"] == "speech"
+
+
+def test_lab_job_unreachable_and_inbox_preserve_local_state(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
+) -> None:
+    run = Run.prepare(EXAMPLES / "lab.json", "demo")
+    run.phase, run.lab_run_id = "lab_submitted", "demo.lab1"
+    run.save()
+    invoke = Mock(side_effect=cli.Problem("gpuops_unavailable", "private-message"))
+    monkeypatch.setattr(cli.gpuops, "invoke", invoke)
+    assert not command(monkeypatch, capsys, "inbox")["jobs"]
+    invoke.assert_not_called()
+    brief = command(monkeypatch, capsys, "job", run.spec.id, "--brief")
+    assert not brief["ok"]
+    (item,) = command(monkeypatch, capsys, "inbox", "--with-lab")["jobs"]
+    for row in (brief, item):
+        assert "private-message" not in str(row)
+        assert row["status"] == "lab_submitted" and not row["terminal"]
+        assert row["observation_error"] == "gpuops_unavailable"
+        assert row["next_action"] == "inspect_lab"
+
+
+def test_logs_forward_gpuops_tail_or_use_colab_cursor(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
+) -> None:
+    run = Run.prepare(EXAMPLES / "lab.json", "demo")
+    run.phase, run.lab_run_id = "lab_submitted", "demo.lab1"
+    run.save()
+    (run.folder / "tail.log").write_text("Colab")
+    invoke = Mock(return_value={"ok": True, "content": "end", "truncated": True})
+    monkeypatch.setattr(cli.gpuops, "invoke", invoke)
+    args = ("logs", run.spec.id)
+    lab = command(monkeypatch, capsys, *args, "--tail-bytes", "3")
+    assert lab["log"] == "end" and lab["truncated"]
+    local = command(monkeypatch, capsys, *args, "--colab", "--offset", "2", "--tail-bytes", "3")
+    assert local["log"] == "lab" and local["next_offset"] == 5 and not local["truncated"]
+    for flags in [("--tail-bytes", "0"), ("--offset", "1"), ("--colab", "--offset", "-1")]:
+        assert not command(monkeypatch, capsys, *args, *flags)["ok"]
+    invoke.assert_called_once_with(
+        "logs", "demo.lab1", "--server", "gpu-server", "--tail-bytes", "3"
+    )
