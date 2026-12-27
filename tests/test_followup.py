@@ -173,3 +173,26 @@ def test_existing_gpuops_followup_stays_under_its_original_owner(
     assert result["error"] == "gpuops_followup_active"
     command("followup", "stop", "trial")
     invoke.assert_called_once_with("followup", "list", "--run-id", "existing")
+
+
+def test_monitor_delegates_to_new_chat_after_transfer(
+    run: Run, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(agent.shutil, "which", lambda _: "codex")
+    monkeypatch.setenv("CODEX_THREAD_ID", "original-chat")
+    command("followup", "register", "trial", "--action", "review", "--wake")
+    monkeypatch.setenv("CODEX_THREAD_ID", "new-chat")
+    command("followup", "transfer", "trial", "--wake")
+    # The monitor was launched by the original chat.
+    monkeypatch.setenv("CODEX_THREAD_ID", "original-chat")
+    run.phase, run.lab_run_id = "lab_submitted", "trial.lab1"
+    run.save()
+    responses = [{"ok": True, "groups": [], "followups": []}, {"ok": True, "id": "group"}]
+    calls = Mock(side_effect=[subprocess.CompletedProcess([], 0, json.dumps(r)) for r in responses])
+    monkeypatch.setattr(subprocess, "run", calls)
+    followup.dispatch(run)
+    registration = calls.call_args.kwargs
+    assert "CODEX_THREAD_ID" not in registration["env"]
+    assert json.loads(registration["input"])["target"]["session_id"] == "new-chat"
+    assert agent.current_thread() == "original-chat"
+    assert command("followup", "show", "trial")["delivery"] == "delegated"

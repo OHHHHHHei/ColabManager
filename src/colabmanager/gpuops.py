@@ -11,13 +11,17 @@ from .local import Problem, write_json
 
 
 def invoke(
-    *args: str, timeout: float = 100, document: dict[str, Any] | None = None
+    *args: str,
+    timeout: float = 100,
+    document: dict[str, Any] | None = None,
+    env: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     try:
         result = subprocess.run(
             ["gpuops", *args, "--json"],
             stdin=subprocess.DEVNULL if document is None else None,
             input=json.dumps(document) if document is not None else None,
+            env=env,
             capture_output=True,
             text=True,
             timeout=timeout,

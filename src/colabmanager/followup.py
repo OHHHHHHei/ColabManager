@@ -118,7 +118,12 @@ def _delegate(run: Run, item: Followup, message: str) -> None:
         "notify": "none",
         "resume": True,
     }
-    result = gpuops.invoke("followup", "register", "-", document=document)
+    # A long-lived monitor can still have the previous owner's chat in its environment.
+    # The new owner bound the explicit target when requesting a wake.
+    env = os.environ.copy()
+    for key, _ in SESSIONS.values():
+        env.pop(key, None)
+    result = gpuops.invoke("followup", "register", "-", document=document, env=env)
     if not result.get("ok") or not result.get("id"):
         raise Problem("gpuops_registration_failed", "Check GPUOps follow-up registration.")
     item.group_id = result["id"]
