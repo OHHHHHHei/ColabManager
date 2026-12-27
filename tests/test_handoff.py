@@ -119,11 +119,15 @@ def test_lab_only_after_depletion_and_confirmed_loss(paused: Run) -> None:
         handoff.prepare(paused, None)
 
 
-def test_no_account_handoff_after_a_limit_or_lost_instance(paused: Run) -> None:
+def test_no_account_handoff_after_a_limit_or_lost_instance(paused: Run, balances: dict) -> None:
     paused.usage = budget(0)
     paused.pause_reason = "requested"
-    with pytest.raises(Problem, match="depleted"):
-        handoff.plan(paused)
+    balances["alpha"] = budget(0)
+    assert handoff.plan(paused).recommended_account is None
+    balances["alpha"] = budget(30)
+    options = handoff.plan(paused)
+    assert options.recommended_account == "alpha" and options.lab_host is None
+    assert [row.account for row in options.candidates] == ["alpha"]
     paused.pause_reason, paused.spec.lab = "budget", None
     with pytest.raises(Problem, match="depleted"):
         handoff.plan(paused)

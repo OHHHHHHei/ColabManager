@@ -30,7 +30,9 @@ def diagnosis(run: Run, row: dict[str, Any]) -> dict[str, Any]:
     """Keep the observer's precedence for access, monitor and cleanup issues."""
     advice = recovery.advice(run)
     category = advice["category"]
-    if row["needs_user"]:
+    if row["next_action"] == "review":
+        category = "decision"
+    elif row["needs_user"]:
         category = "access"
     elif row["next_action"] == "watch":
         category = "monitor"
@@ -132,5 +134,9 @@ def doctor(
             _live_recovery(run, job, snapshots[run.account])
         jobs.append(job)
     result["jobs"] = jobs
-    result["attention"] = [job["id"] for job in jobs if job["actor"] in {"user", "agent"}]
+    result["attention"] = [
+        job["id"]
+        for job in jobs
+        if job["actor"] in {"user", "agent"} and job.get("event_state") != "completed"
+    ]
     return result

@@ -90,6 +90,8 @@ Multiple readers can wait on one monitor. By default, `wait` returns when a job 
 
 Read `status`, `cleanup`, `next_action` and `actor` together. A successful trainer can still have an unverified allocation on another account. The [observation guide](docs/experiments.md#read-only-observation) covers the JSON fields, exit codes and log offsets.
 
+Use [event receipts](docs/actions.md) to acknowledge an incident once, record a conclusion with `complete` and let `wait` continue following other jobs. To continue a deliberate pause, check `plan ID` and use `resume ID --same-account` when ready.
+
 ## Wait for a GPU
 
 Use `--gpu G4` for a strict request. If both models suit the experiment, use `--gpu G4,A100` to try them in that order. Use your own manifest for the following commands.

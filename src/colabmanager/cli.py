@@ -13,6 +13,7 @@ from typing import Any, get_args
 
 from . import (
     accounts,
+    actions,
     agent,
     batches,
     diagnostics,
@@ -190,7 +191,20 @@ def run_command(args: argparse.Namespace) -> dict[str, object]:
             scoped=bool(args.batch or args.ids or args.project or args.account or args.status),
         )
     if args.command == "inbox":
-        return {"ok": True, "jobs": observer.inbox(recent_runs(args), with_lab=args.with_lab)}
+        jobs = observer.inbox(
+            recent_runs(args), with_lab=args.with_lab, include_completed=args.include_completed
+        )
+        return {"ok": True, "jobs": jobs}
+    if args.command in {"acknowledge", "complete"}:
+        run = Run.load(args.event_id.partition(":")[0])
+        row = observer.snapshots([run], with_lab=True)[0]
+        return actions.update(
+            run,
+            args.event_id,
+            current=row.get("event_id"),
+            summary=args.summary,
+            needs_user=args.needs_user,
+        )
     if args.command == "notifications":
         run = Run.load(args.id)
         if args.mode:
@@ -249,7 +263,8 @@ def run_command(args: argparse.Namespace) -> dict[str, object]:
                     run = recovery.prepare(current)
         else:
             with engine.locked_run(args.id) as paused:
-                run = handoff.prepare(paused, args.account)
+                target = paused.account if args.same_account else args.account
+                run = handoff.prepare(paused, target)
         if not args.foreground:
             engine.spawn_monitor(run.spec.id)
             accepted: dict[str, object] = {
@@ -269,7 +284,12 @@ def run_command(args: argparse.Namespace) -> dict[str, object]:
     else:
         run = Run.load(args.id)
     if args.command == "events":
-        return {"ok": True, "id": args.id, "events": diagnostics.events(run)}
+        return {
+            "ok": True,
+            "id": args.id,
+            "events": diagnostics.events(run),
+            "decisions": actions.receipts(run),
+        }
     if args.command == "pause":
         if run.phase not in {"running", "saving"} or not run.spec.checkpoint:
             raise Problem("not_pausable", "Pause requires a running checkpoint-capable trainer.")
@@ -346,6 +366,8 @@ def parser() -> argparse.ArgumentParser:
         "watch": "Resume monitoring an existing run in the foreground",
         "wait": "Observe one or more jobs without taking over their monitors",
         "inbox": "List runs needing agent or user action",
+        "acknowledge": "Claim a pending event and suppress repeated action waits",
+        "complete": "Record a local conclusion or a decision for the user",
         "doctor": "Diagnose runs and optionally check live resources",
         "recover": "Inspect recovery options or explicitly reattach or restore a checkpoint",
         "recap": "Summarize outcomes and a declared numeric metric",
@@ -379,10 +401,19 @@ def parser() -> argparse.ArgumentParser:
                 cmd.set_defaults(ids=[])
             if name in {"inbox", "doctor"}:
                 cmd.add_argument("--with-lab", action="store_true", help="Also query GPUOps")
+            if name == "inbox":
+                cmd.add_argument("--include-completed", action="store_true")
             if name == "doctor":
                 cmd.add_argument("--live", action="store_true", help="Check Colab assignments")
             if name == "recap":
                 cmd.add_argument("--metric", help="Read one numeric key from declared results")
+        elif name in {"acknowledge", "complete"}:
+            cmd.add_argument("event_id")
+            if name == "complete":
+                cmd.add_argument("--summary", required=True)
+                cmd.add_argument("--needs-user", action="store_true")
+            else:
+                cmd.set_defaults(summary=None, needs_user=False)
         elif name == "wait":
             cmd.add_argument("ids", nargs="*", metavar="ID")
             cmd.add_argument("--batch")
@@ -439,6 +470,11 @@ def parser() -> argparse.ArgumentParser:
         if name == "resume":
             target = cmd.add_mutually_exclusive_group(required=True)
             target.add_argument("--account", help="A ready alias reported by plan")
+            target.add_argument(
+                "--same-account",
+                action="store_true",
+                help="Continue a manual pause on its original alias",
+            )
             target.add_argument("--lab", action="store_true", help="Use the planned GPUOps host")
         if name == "recover":
             cmd.add_argument("--apply", action="store_true", help="Act on the recovery decision")
