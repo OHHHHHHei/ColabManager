@@ -92,6 +92,8 @@ Colab 日志可把上次的 `next_offset` 传给 `--offset`，切换账号后从
 
 用 `acknowledge EVENT_ID` 认领待办，`complete EVENT_ID --summary TEXT` 记录结论。等待一组实验时，已认领的旧故障不会挡住其他实验。需要用户决定时加 `--needs-user`。手动暂停后可先看 `plan ID`，再用 `resume ID --same-account` 从原账号续跑。详见[待办与续跑](docs/actions.md)。
 
+[跨会话交接](docs/followup.md)支持 Codex、Claude Code 和 Antigravity。用 `followup register` 登记任务，`followup show` 读取上下文，`followup transfer` 转交。默认静默，实验室阶段可选 GPUOps 唤醒。
+
 ## 让 Agent 按任务选择通知
 
 宿主支持后台命令结束后唤回 Agent 时，优先用静默模式配合 `wait`。监控器照常排队、保存断点和释放实例。静默模式本身不会唤醒 Agent，预算暂停后的跨账号续训仍需要 Agent 接手。

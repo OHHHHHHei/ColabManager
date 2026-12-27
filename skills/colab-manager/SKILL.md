@@ -44,6 +44,12 @@ Check a group locally with `colabmgr batch submit BATCH FILE1 FILE2 --accounts A
 
 Discover with `colabmgr batch list --json`. Use `colabmgr wait --batch BATCH --timeout 30m --json` and `colabmgr recap --batch BATCH --metric NAME --json`. Declare `project`, `purpose`, `variant`, numeric `seed` and a flat JSON `result_path` (up to 64 KiB). Pass the real seed in the training arguments. Check job, file and metric status separately. Only combine comparable measurements from distinct seeds. Verify the evaluation protocol before drawing conclusions.
 
+## Share ownership
+
+- Check `colabmgr followup list --json` and `followup show ID --json` for the current owner and task. Verify the latest job before acting, including when woken from an old message.
+- With ordinary alerts off, use `colabmgr followup register ID --owner OWNER --action TEXT --context TEXT --json`. Owners are `codex`, `claude-code` and `antigravity`. Keep notes free of secrets. Use `followup transfer ID --owner OWNER` to hand over and `followup stop ID` to end delivery. Neither stops training.
+- Registration and transfer default to silent. Use a background wait when your harness supports it. For a requested wake in the current Codex chat add `--wake`. For lab-only delivery use `--wake-on-lab` in a supported desktop chat. GPUOps handles lab delivery. Claude Code Desktop and Antigravity adapters are experimental. Check `delivery` and investigate unknown outcomes before retrying.
+
 ## GPU queue
 
 Use `--gpu G4` for a strict request or `--gpu G4,A100` for ordered alternatives. The submission flag `--wait 2h` limits queue time including other jobs on that account. GPUs default to six hours, CPU to one round. Use `--wait 0` for one round. Check `colabmgr queue --json` for positions and retries. Use `colabmgr cancel ID --json` to withdraw pending requests and confirm with `job`.

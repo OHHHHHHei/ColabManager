@@ -42,6 +42,14 @@ def configure(run: Run, mode: NotificationMode) -> None:
 def _send(run: Run, message: str) -> Notification:
     try:
         thread = (run.folder / "codex-thread").read_text()
+    except OSError:
+        return "failed"
+    return queue(thread, message)
+
+
+def queue(thread: str, message: str) -> Notification:
+    """Queue one explicit message without assuming the agent has received it."""
+    try:
         process = subprocess.run(
             ["codex", "queue", "--thread", thread, "--message", message],
             stdin=subprocess.DEVNULL,

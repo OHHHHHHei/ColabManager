@@ -92,6 +92,8 @@ Read `status`, `cleanup`, `next_action` and `actor` together. A successful train
 
 Use [event receipts](docs/actions.md) to acknowledge an incident once, record a conclusion with `complete` and let `wait` continue following other jobs. To continue a deliberate pause, check `plan ID` and use `resume ID --same-account` when ready.
 
+[Share a follow-up](docs/followup.md) across Codex, Claude Code and Antigravity. Keep the action and context locally, transfer ownership and optionally wake a supported session. GPUOps handles delivery after a lab handoff.
+
 ## Wait for a GPU
 
 Use `--gpu G4` for a strict request. If both models suit the experiment, use `--gpu G4,A100` to try them in that order. Use your own manifest for the following commands.
