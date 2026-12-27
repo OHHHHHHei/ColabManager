@@ -36,9 +36,27 @@ GPU 默认最多等 6 小时，CPU 默认不等待。用 `--wait 0` 只试一轮
 
 临时缺卡后依次等待 2、5、10、15 分钟，之后每 15 分钟再试。服务端要求更长冷却时间时按其要求等待。权限或额度受限时停止。申请结果无法核实时保留 `allocation_unknown`，由 Agent 检查。详情见[队列说明](docs/experiments.md#gpu-queue)。
 
+## 让 Agent 静默等待和跨会话接手
+
+Codex、Claude Code 和 Antigravity 可以共用同一台控制机的本地记录。新会话不知道实验 ID 时，先看 `inbox`。需要同时查看已交给 GPUOps 的任务时加 `--with-lab`。
+
+```sh
+colabmgr inbox --json
+colabmgr wait run-a run-b --until action --timeout 30m --json
+colabmgr job run-a --brief --json
+colabmgr logs run-a --tail-bytes 4096 --json
+colabmgr history --project speech --since 7d --status paused --json
+```
+
+多个 Agent 可以同时等待同一组实验。任一任务需要接手或整组结束时，`wait` 返回。退出码 124 表示本次观察超时，可以用原 ID 或 `pending_run_ids` 继续等。退出等待不影响训练、监控和预算保护。拿卡的排队时限由提交时的 `--wait` 单独控制。
+
+摘要里的 `status` 表示任务状态，`cleanup` 表示实例清理情况。主训练成功后，其他账号仍可能需要核查。结合 `next_action`、`actor` 和 `needs_user` 决定下一步。预算暂停后可按 `plan` 检查续跑条件。手动暂停会保持暂停。交给 GPUOps 后，继续用原实验 ID 等待实际结果。
+
+Colab 日志可把上次的 `next_offset` 传给 `--offset`，切换账号后从 0 重新读取。`truncated=true` 表示这次只取回了部分日志。详见[观察命令说明](docs/experiments.md#read-only-observation)。
+
 ## 让 Agent 按任务选择通知
 
-Agent 已在后台跟进时，默认静默，通过 `colabmgr job ID --json` 查看进度、预警和断点状态。监控器照常排队、保存断点和释放实例。静默模式不会唤醒 Agent，预算暂停后的跨账号续训仍需要 Agent 主动检查并接手。
+宿主支持后台命令结束后唤回 Agent 时，优先用静默模式配合 `wait`。监控器照常排队、保存断点和释放实例。静默模式本身不会唤醒 Agent，预算暂停后的跨账号续训仍需要 Agent 接手。
 
 | 提交选项 | 模式 | 发到 Codex 会话的消息 |
 |---|---|---|
@@ -114,7 +132,7 @@ colabmgr resume linear-demo --account second --json
 | `colabmgr submit examples/cpu.json --account research --json` | 在专属 CPU 实例运行 16 步计数示例，可能消耗额度 |
 | `colabmgr job counter-demo --json` | 查看执行状态、进度、断点和本地结果目录 |
 | `colabmgr logs counter-demo --json` | 读取当前执行阶段的日志，追加 `--colab` 可查看原 Colab 日志 |
-| `colabmgr pause counter-demo --json` | 请求保存并退出。未指定候选账号且配置了实验室时直接交接给 GPUOps |
+| `colabmgr pause counter-demo --json` | 请求保存并退出。手动暂停不会自动交接给 GPUOps |
 | `colabmgr history --json` | 列出本地实验及 GPUOps 续跑编号 |
 | `colabmgr watch counter-demo --json` | 本地监控中断后前台接续监控 |
 

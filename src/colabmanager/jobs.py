@@ -48,6 +48,7 @@ class Experiment(BaseModel):
 
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
     id: str = Field(pattern=r"^[a-z0-9][a-z0-9._-]{0,63}$")
+    project: str = Field(default="colabmanager", min_length=1, max_length=96)
     script: Filename
     hardware: Literal["CPU", GPU] = "CPU"
     fallback_gpus: list[GPU] = []
@@ -260,6 +261,14 @@ class Run(BaseModel):
     @property
     def artifacts(self) -> Path:
         return self.folder / "artifacts"
+
+    @property
+    def checkpoint_ready(self) -> bool:
+        return (
+            self.spec.checkpoint is not None
+            and self.checkpoint_version is not None
+            and (self.artifacts / self.spec.checkpoint).is_file()
+        )
 
     def save(self) -> None:
         self.updated_at = timestamp()

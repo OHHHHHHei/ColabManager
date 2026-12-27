@@ -67,10 +67,10 @@ def check(run: Run, vm: Instance) -> None:
     marker = run.folder / STOP
     limit = run.spec.stall_minutes
     if run.pause_reason is None:
-        if run.save_in_minutes == 0:
-            run.pause_reason = "budget"
-        elif marker.exists():
+        if marker.exists():
             run.pause_reason = "requested"
+        elif run.save_in_minutes == 0:
+            run.pause_reason = "budget"
         elif limit is not None and now - run.last_activity >= limit * 60:
             run.pause_reason = "stalled"
         else:

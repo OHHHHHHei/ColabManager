@@ -146,7 +146,7 @@ def released(run: Run, *, lost: bool = False) -> None:
     if (
         run.phase in {"paused", "lost"}
         and not run.alternates
-        and run.pause_reason != "stalled"
+        and run.pause_reason not in {"stalled", "requested"}
         and run.spec.lab
         and run.checkpoint_version is not None
         and run.exit_code in (75, None)
