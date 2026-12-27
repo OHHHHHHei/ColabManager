@@ -188,8 +188,9 @@ def transfer(run: Run, job: dict[str, Any]) -> None:
     ssh = _ssh_host(host)
     remote = job["working_directory"]
     files = [run.folder / "inputs" / name for name in run.spec.uploads]
-    if run.spec.checkpoint:
-        files.append(run.artifacts / run.spec.checkpoint)
+    checkpoint = run.checkpoint_path
+    if checkpoint:
+        files.append(checkpoint)
     try:
         subprocess.run(
             ["ssh", "-oBatchMode=yes", ssh, "mkdir", "-p", remote],

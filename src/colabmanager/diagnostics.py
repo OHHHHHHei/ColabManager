@@ -22,6 +22,8 @@ def events(run: Run) -> list[dict[str, Any]]:
             entry = {**base, "event": event, "at": at}
             if event == "checkpoint":
                 entry["progress"] = session.checkpoint_progress
+                if session.checkpoint_sync:
+                    entry["checkpoint_sync"] = session.checkpoint_sync.model_dump()
             result.append(entry)
     return result
 
@@ -78,7 +80,7 @@ def _lab_health() -> list[dict[str, Any]]:
 def _live_recovery(run: Run, job: dict[str, Any], snapshot: dict[str, Any]) -> None:
     """A live preflight may rule out a locally recoverable checkpoint."""
     assert run.usage
-    reason, _ = status.availability(run.spec, snapshot, run.usage.cu_per_hour)
+    reason, _ = status.availability(run.budget_spec, snapshot, run.usage.cu_per_hour)
     if reason == "ready":
         return
     job.update(can_recover=False, reason=reason, next_action="inspect_queue", category="allocation")

@@ -111,7 +111,7 @@ def acquire(run: Run, api: Colab, stop: Event | None = None) -> Instance | None:
 
     usage = run.usage = api.usage()
     previous_rate = run.previous[-1].usage.cu_per_hour if run.previous else None
-    reason = run.spec.availability(usage, previous_rate)
+    reason = run.budget_spec.availability(usage, previous_rate)
     if reason == "busy":
         # A VM can appear during backoff after a timed-out creation request.
         if entry.reason in UNCERTAIN:

@@ -96,6 +96,8 @@ Colab 日志可把上次的 `next_offset` 传给 `--offset`，切换账号后从
 
 用 [`cost` 和 `benchmark`](docs/efficiency.md) 比较不同会话的训练时间、每千步耗时与预估 CU。`route --optimize time` 或 `--optimize cost` 只在允许的 GPU 型号都有可比数据时调整顺序。
 
+[断点同步](docs/checkpoints.md)支持按时间或训练步数下载，指定控制机上的挂载目录，并根据传输速度调整保存窗口。首个和退出时的新断点会优先同步。
+
 ## 让 Agent 按任务选择通知
 
 宿主支持后台命令结束后唤回 Agent 时，优先用静默模式配合 `wait`。监控器照常排队、保存断点和释放实例。静默模式本身不会唤醒 Agent，预算暂停后的跨账号续训仍需要 Agent 接手。

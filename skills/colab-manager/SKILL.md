@@ -61,6 +61,12 @@ Use `--gpu G4` for a strict request or `--gpu G4,A100` for ordered alternatives.
 
 For the first available GPU across approved, funded accounts, submit one experiment with `colabmgr submit FILE --race ALIAS1 ALIAS2 ALIAS3 --gpu A100 --wait 2h --json`. The first match launches the trainer. Other assignments may briefly incur charges before release. Inspect `queue.winner` and `queue.requests`. Never add accounts to bypass a service restriction. Budget destinations require explicit `--alternates`.
 
+## Large checkpoints
+
+- For a trainer writing one checkpoint file, use `checkpoint_interval_seconds` and/or `checkpoint_interval_steps` to limit intermediate downloads. The first and final new versions take priority. A longer interval increases potential rollback on a lost runtime.
+- Set `checkpoint_dir` to an existing writable absolute directory on the controller for mounted storage. Keep it mounted and allow room for both files during a download. The Colab client still buffers the whole file.
+- Review `checkpoint_sync` and `effective_save_minutes` in the brief. Allow time for serialization and upload too. Confirm `restored_step` from a trainer's initial `restore` progress report, or inspect the restore log.
+
 ## Checkpoints and GPUOps
 
 Follow the [trainer contract](https://github.com/OHHHHHHei/ColabManager/blob/main/docs/experiments.md). Publish complete checkpoints at `COLABMGR_CHECKPOINT`. Check `COLABMGR_STOP` after safe steps, save and exit 75 on request. Emit cumulative `GPUOPS_PROGRESS`, starting a resumed session with phase `restore` after loading the checkpoint. Allow enough time for silent stages and transfers. After `stall_minutes` (default 30) without progress, the controller requests a save. Use `null` for intentionally quiet trainers when appropriate. After `grace_minutes` (default 5) it can stop training and release. Three failed final sync attempts also trigger release. Unsynced files can be lost.

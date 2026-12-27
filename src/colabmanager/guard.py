@@ -15,6 +15,7 @@ def observe(run: Run, receipt: dict[str, Any]) -> None:
     """Wall-clock heartbeats alone do not establish that a training step advanced."""
     log = receipt["log"]
     tail = run.folder / "tail.log"
+    version = receipt.get("checkpoint_version")
     samples = list(reports(log))
     sample = progress(samples)
     if sample:
@@ -29,21 +30,25 @@ def observe(run: Run, receipt: dict[str, Any]) -> None:
             or sample["current"] > prior
         )
     else:
-        version = receipt["checkpoint_version"]
-        advanced = (version is not None and version != run.checkpoint_version) or (
+        advanced = (version is not None and version != run.observed_checkpoint_version) or (
             bool(log) and (not tail.exists() or tail.read_text() != log)
         )
     if advanced or run.last_activity is None:
         run.last_activity = time.time()
     tail.write_text(log)
     run.progress = sample
+    # A version skipped by the download policy must not reset the stall clock on every poll.
+    run.observed_checkpoint_version = version
+    run.observed_checkpoint_bytes = receipt.get("checkpoint_bytes")
+    if run.usage and run.observed_checkpoint_bytes:
+        run.save_in_minutes = run.budget_spec.save_in(run.usage)
 
 
 def sample_budget(run: Run, api: Colab) -> None:
     try:
         run.usage = api.usage()
         run.measurements.observe_usage(run.usage)
-        run.save_in_minutes = run.spec.save_in(run.usage)
+        run.save_in_minutes = run.budget_spec.save_in(run.usage)
     except Exception as exc:
         run.usage = None
         run.save_in_minutes = None

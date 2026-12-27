@@ -96,6 +96,8 @@ Use [event receipts](docs/actions.md) to acknowledge an incident once, record a 
 
 Use [`cost` and `benchmark`](docs/efficiency.md) to compare observed training time and estimated Colab CU across sessions. To rank the permitted GPU models with comparable historical data, pass `--optimize time` or `--optimize cost` to `route`.
 
+[Checkpoint synchronization](docs/checkpoints.md) supports a time or step interval, a controller-mounted directory and a save window informed by observed transfer speed. The first and final new versions bypass the interval.
+
 ## Wait for a GPU
 
 Use `--gpu G4` for a strict request. If both models suit the experiment, use `--gpu G4,A100` to try them in that order. Use your own manifest for the following commands.
