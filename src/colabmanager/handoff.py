@@ -90,7 +90,8 @@ def plan(run: Run) -> Plan:
     elif (
         run.spec.lab
         and run.pause_reason == "budget"
-        and all(session.reason == "budget" for session in run.previous)
+        # A recovery stays on the same account until that account reaches its budget.
+        and all(session.reason in {"budget", "instance_lost"} for session in run.previous)
         and all(row.reason == "low_budget" for row in rows)
     ):
         result.lab_host = run.spec.lab.host
@@ -115,19 +116,28 @@ def prepare(run: Run, account: str | None) -> Run:
         return _resume_colab(run, account)
 
 
-def _resume_colab(run: Run, account: str) -> Run:
-    assert run.usage and run.pause_reason
+def _resume_colab(run: Run, account: str, *, recovery: bool = False) -> Run:
+    """Start a new session under the caller's run and account locks."""
+    reason = "instance_lost" if recovery else run.pause_reason
+    assert run.usage and reason
     session = SessionSummary(
         account=run.account,
+        hardware=run.allocation.target or run.spec.hardware,
+        milestones=run.milestones,
         ended_at=run.updated_at,
         usage=run.usage,
         progress=run.progress,
-        reason=run.pause_reason,
+        checkpoint_at=run.checkpoint_at,
+        checkpoint_progress=run.checkpoint_progress,
+        first_progress=run.first_progress,
+        reason=reason,
         notification=run.notification,
     )
     tail = run.folder / "tail.log"
     if tail.exists():
-        tail.replace(run.folder / f"session-{run.account}.log")
+        number = 1 + sum(s.account == run.account for s in run.previous)
+        suffix = f"-{number}" if number > 1 else ""
+        tail.replace(run.folder / f"session-{run.account}{suffix}.log")
     (run.folder / STOP).unlink(missing_ok=True)
     resumed = Run(
         spec=run.spec,
@@ -135,6 +145,7 @@ def _resume_colab(run: Run, account: str) -> Run:
         alternates=run.alternates,
         previous=[*run.previous, session],
         created_at=run.created_at,
+        recovery_attempts=run.recovery_attempts + int(recovery),
     )
     resumed.save()
     return resumed

@@ -5,9 +5,8 @@ import time
 from datetime import datetime
 from typing import Any
 
-from . import agent, gpuops, handoff
+from . import agent, gpuops, recovery
 from .jobs import TERMINAL, WAITING, Run
-from .local import Problem
 
 LAB_TERMINAL = {"succeeded", "failed", "cancelled"}
 STARTUP_GRACE = 10  # A freshly submitted run can precede its detached monitor.
@@ -40,22 +39,14 @@ def _decision(run: Run, row: dict[str, Any]) -> tuple[str, str, str | None]:
         return "watch", "agent", "monitor_missing"
     if row.get("observation_error"):
         return "inspect_lab", "agent", row["observation_error"]
-    if run.phase == "paused" and run.pause_reason == "requested":
-        return "none", "none", "requested"
-    if run.phase in {"paused", "lost"} and run.pause_reason == "budget":
-        try:
-            handoff.check_source(run)
-        except Problem as exc:
-            return "inspect_checkpoint", "agent", exc.code
-        return "plan", "agent", "budget"
-    if run.phase == "paused":
-        return "inspect_checkpoint", "agent", run.pause_reason
-    if run.phase == "timed_out":
-        return "inspect_queue", "agent", run.allocation.reason or run.error
-    if row["status"] in {"blocked", "failed", "lost"}:
-        return "inspect_failure", "agent", row.get("failure_reason") or run.error or row["status"]
+    if run.phase == "lab_submitted" and row["status"] == "failed":
+        return "inspect_failure", "agent", row.get("failure_reason") or "failed"
     if run.phase == "releasing" and (run.warning == "release_pending" or run.error):
         return "inspect_release", "agent", run.error or "release_pending"
+    if row["terminal"] and run.phase not in {"succeeded", "cancelled", "lab_submitted"}:
+        decision = recovery.advice(run)
+        action = decision["next_action"]
+        return action, "none" if action == "none" else "agent", decision["reason"]
     if row["terminal"]:
         return "none", "none", None
     if run.phase == "lab_submitted":
@@ -103,6 +94,15 @@ def brief(run: Run, lab: dict[str, Any] | None = None) -> dict[str, Any]:
     ]
     if reauth:
         row["reauth_accounts"] = reauth
+    if run.spec.batch_id:
+        row["batch_id"] = run.spec.batch_id
+    if run.checkpoint_at:
+        row.update(checkpoint_at=run.checkpoint_at, checkpoint_progress=run.checkpoint_progress)
+    if run.previous:
+        row["source_checkpoint_progress"] = run.previous[-1].checkpoint_progress
+        row["first_progress"] = run.first_progress
+        if run.first_progress and run.first_progress.get("phase") == "restore":
+            row["restored_step"] = run.first_progress["current"]
     if run.progress:
         row["colab_progress" if run.phase == "lab_submitted" else "progress"] = run.progress
     retries = [e.allocation.next_attempt_at for e in entries if e.phase in WAITING]
@@ -126,13 +126,17 @@ def brief(run: Run, lab: dict[str, Any] | None = None) -> dict[str, Any]:
     return row
 
 
-def inbox(records: list[Run], *, with_lab: bool) -> list[dict[str, Any]]:
+def snapshots(records: list[Run], *, with_lab: bool) -> list[dict[str, Any]]:
     lab = [r for r in records if r.phase == "lab_submitted"]
-    snapshots = gpuops.observe_jobs(lab, 5) if with_lab and lab else {}
-    for snapshot in snapshots.values():
+    remote = gpuops.observe_jobs(lab, 5) if with_lab and lab else {}
+    for snapshot in remote.values():
         if not snapshot["status"] and not snapshot["observation_error"]:
             snapshot["observation_error"] = "gpuops_unavailable"
-    rows = (brief(r, snapshots.get(r.spec.id)) for r in records)
+    return [brief(r, remote.get(r.spec.id)) for r in records]
+
+
+def inbox(records: list[Run], *, with_lab: bool) -> list[dict[str, Any]]:
+    rows = snapshots(records, with_lab=with_lab)
     return [row for row in rows if row["actor"] in {"agent", "user"}]
 
 

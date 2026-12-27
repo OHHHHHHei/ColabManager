@@ -10,6 +10,10 @@ Start with [cpu.json](../examples/cpu.json) and [counter.py](../examples/counter
 |---|---|
 | `id` | Unique local run ID. Use 1–64 lowercase letters, digits, dots, underscores or hyphens. Start with a letter or digit. |
 | `project` | Optional project label, 1–96 characters. Defaults to `colabmanager`. The GPUOps handoff preserves it. |
+| `batch_id`, `purpose`, `variant`, `seed` | Optional experiment labels. Pass the actual seed and other hyperparameters to your trainer in `args`. |
+| `result_path` | Flat JSON file name. Automatically included in required outputs. |
+| `expected_minutes` | Positive duration estimate for the read-only route preview. |
+| `keep_awake` | Default false. On macOS, opt in to preventing idle system sleep while the local monitor runs. |
 | `script`, `args` | Python entry point and optional string arguments. The controller invokes an argument vector without a shell. |
 | `hardware` | CPU by default. GPU choices in this release are T4, L4, G4, A100 and H100, subject to the selected account and capacity. |
 | `fallback_gpus` | Optional ordered list of additional acceptable GPUs, for example `["A100", "L4"]` after a primary G4. |
@@ -27,6 +31,41 @@ Start with [cpu.json](../examples/cpu.json) and [counter.py](../examples/counter
 | `lab` | Optional GPUOps destination. A checkpoint is required. |
 
 File names are flat, distinct, and start with a letter, digit or underscore. Subsequent characters may also include dots and hyphens. The supervisor reserves the prefix `colabmgr-`. Inputs are copied to the local run directory at submission. Dependencies, data outside the input list, and server-specific paths remain the experiment's responsibility.
+
+## Account selection
+
+```sh
+colabmgr route train.json --dry-run --accounts first second --gpu A100,T4 --with-lab --json
+```
+
+`route` is always read-only. Omit `--accounts` to inspect all registered aliases. Explicitly choose the authorized set for the experiment. The local queue, live assignments, GPU eligibility, CU reserve and expected save window affect the recommendation. An unverified request in `uncertain_run_ids` calls for inspection. It does not prove a VM is currently active. With a configured lab, `--with-lab` checks the named GPUOps worker.
+
+For each model, the estimate uses the median positive hourly rate from recorded sessions with a single assignment. `samples`, `uncertainty` and the observed range describe this evidence. The actual consumption rate applies to a whole account. A projected cost in `expected_cu` is not a bill. With no sample the rate stays unknown. `expected_minutes` helps prefer a model that can cover the expected duration before the save threshold or timer. Ties follow the requested model order, then higher balance, then account order.
+
+Read `candidates` even on a successful query. If an allowed fallback fits better, `skipped_targets` explains why. Pass `recommended_hardware` explicitly as `--gpu MODEL` for a strict GPU submission. Use a CPU manifest without `--gpu` for CPU. A recommendation reserves nothing. The monitor checks actual account availability when the job reaches the front of its queue.
+
+## Batches and results
+
+```sh
+colabmgr batch submit fit examples/linear.json examples/linear-29.json --accounts first second --dry-run --json
+colabmgr batch submit fit examples/linear.json examples/linear-29.json --accounts first second --json
+colabmgr batch list --project linear --json
+colabmgr batch show fit --with-lab --json
+colabmgr wait --batch fit --until action --timeout 15m --json
+colabmgr recap --batch fit --metric mse --json
+```
+
+The second command allocates real resources. Each manifest needs a unique run ID. Supply one alias per file in order, or use one alias with a positive queue allowance such as `--wait 10m` for serial work. A batch submission runs silently. Use individual `submit FILE --batch ID` commands for different notification, race or handoff policies. All members use the same scheduling and locking rules as standalone jobs.
+
+The local preview validates manifests and reports `registered` without contacting a provider. A submission checks the entire group before launching the first job. If a later launch fails, inspect `failed_id`, `not_started` and `batch show`. Previous jobs continue. A failed monitor launch can leave a saved job ready to reattach. Inspect existing IDs before submitting remaining work.
+
+The controller groups saved records by `batch_id`. The current members are selected when `wait` starts. `history`, `inbox`, `doctor` and `recap` also accept `--batch`. You can pass individual IDs to `doctor` and `recap`. With no selectors, `recap` reads the controller history including accepted lab jobs.
+
+`recap` reports training, file and metric states separately. To read a metric, declare `result_path` and pass `--metric mse`. Use a JSON object such as `{"mse":0.12}` or `{"metrics":{"mse":0.12}}`. Only the named finite number from a successful job is returned. The limit is 64 KiB. A missing, stale, reused or unreadable result cannot contribute a value.
+
+For a lab handoff, ColabManager forwards `project` and the GPUOps metadata fields `purpose`, `variant`, `seed`, `result_path` and `colabmanager.batch_id`. It uses GPUOps result observations and only fetches the declared file via SSH for an explicit metric request. It leaves full lab artifacts in place.
+
+Groups require the same project, batch, purpose and variant and at least two distinct seeds. All entries for a repeated seed are excluded from the aggregate. Check the measurement and dataset before interpreting the mean and range. Labels do not establish experimental validity by themselves.
 
 ## GPU queue
 
@@ -114,6 +153,7 @@ colabmgr history --project speech --status paused --json
 |---|---|
 | `wait` | The monitor or GPUOps is responsible. For a queued retry, `next_attempt_at` is a Unix timestamp. |
 | `plan` | Run `colabmgr plan ID --json` to check authorized destinations and current budgets. The brief only checks local prerequisites. |
+| `recover` | Preview `colabmgr recover ID --json` and check the saved checkpoint. An eligible loss can be retried once on the original account. |
 | `watch` | Recheck the original job and reattach the monitor. The observer allows ten seconds for startup and checks the monitor lock, including during long backoffs. |
 | `inspect_allocation`, `inspect_release` | Check `uncertain_accounts` or `releasing_accounts` and the full queue details. Aliases in `missing_request_ids` have insufficient evidence for an ownership lookup. |
 | `inspect_queue`, `inspect_checkpoint`, `inspect_failure` | Inspect the reason, full job and available files before deciding how to proceed. |
@@ -138,6 +178,27 @@ For accepted lab jobs, `wait` uses the installed `gpuops wait` CLI in batches by
 Start with `colabmgr logs ID --tail-bytes 4096 --json`. Pass the returned `next_offset` as `--offset N` on the next Colab read. This gives the newest available bytes after the offset. `returned_bytes` counts the UTF-8 bytes returned. If the requested range exceeds the retained tail or your byte limit, `truncated` is true and the cursor still advances to the end.
 
 Colab retains up to 64 KiB. Offsets start at zero for each Colab session. Older supervisors lack an absolute cursor, so offsets are relative to their current tail. GPUOps accepts `--tail-bytes` up to 1 MiB. After a handoff, use `--colab` to read the original log with offsets.
+
+## Diagnostics and recovery
+
+```sh
+colabmgr doctor --live --with-lab --since 1d --json
+colabmgr events ID --json
+colabmgr recover ID --json
+```
+
+By default `doctor` uses local records for active jobs and issues. `--live` checks the Colab accounts. With a successful lookup, `missing_run_ids` lists expected assignments absent from that snapshot. A failed lookup yields `null`. Let the monitor confirm loss. `--with-lab` includes GPUOps diagnostics and checks accepted jobs. Read account errors and each job's `next_action` even if the diagnostic command ran successfully.
+
+`events` reconstructs each session's first visit to each stage and its latest checkpoint download. Routine polls add no events. Older runs may lack these timestamps. The latest observed step at download (`checkpoint_progress`) can lag the trainer's actual file contents. After resuming, the brief distinguishes `source_checkpoint_progress` from `first_progress`. If the first `GPUOPS_PROGRESS` record after loading is in phase `restore`, `restored_step` reports the trainer's declared step. See [linear.py](../examples/linear.py) for loading both model and optimizer.
+
+`recover` defaults to a local preview. Within existing authorization, use `colabmgr recover ID --apply --json` for either of these decisions.
+
+- `watch` reattaches a missing monitor to the original ID. A live monitor continues to own its lock.
+- `recover` starts one new Colab session on the same account after confirmed unexpected runtime loss. The source must be released, have a downloaded checkpoint, sufficient budget and no unresolved parallel allocation. Live account checks precede the new session. A failed preflight leaves the checkpoint and attempt intact. The scheduler checks again before allocation.
+
+A budget pause still uses `plan` and `resume`. Intentional pauses, failed training, missing outputs and service restrictions do not authorize a restart. The retry allowance applies to the whole experiment. No daemon retries failed workloads.
+
+On macOS, `keep_awake` uses `caffeinate -i` for the monitor process lifetime. It does not prevent deliberate sleep, lid closure or shutdown. On other systems this field has no effect.
 
 ## Chat notifications
 
@@ -185,7 +246,7 @@ Each run has one detached local monitor. With `submit --foreground`, the submitt
 | `syncing`, `releasing` | Check `run.error` and `sync_attempts`. Keep the monitor online for cleanup. Until release is confirmed the instance can consume units. |
 | `failed` | Read the error and check `released`, logs and saved artifacts. A trainer exit code of 0 can still accompany `output_missing`. |
 | `paused` | Use `plan` for an authorized budget handoff. Otherwise inspect the checkpoint and the pause reason. |
-| `lost` | The recorded endpoint disappeared. Without alternates the monitor can hand off a saved step to a configured lab. With alternates, check `plan` for a lab-only recovery after confirmed depletion during a budget pause. |
+| `lost` | The recorded endpoint disappeared. For an unexpected loss check `recover`. A configured direct lab handoff can use a saved step. For a depleted budget pause with alternates, check `plan` for a lab-only recovery. |
 | `lab_pending`, `lab_unknown` | After bounded retries, correct SSH or GPUOps problems and run `watch` again. Uncertain submissions use `gpuops reconcile` with the original ID. |
 | `blocked` | Check budget, hardware eligibility or the GPUOps rejection. No automatic switch to a different account or server occurs. |
 

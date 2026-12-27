@@ -1,6 +1,6 @@
 ---
 name: colab-manager
-description: Manage Google Colab accounts, queue GPU experiments, follow silent runs across agent sessions, and resume authorized checkpoints on Colab or a GPUOps lab.
+description: Choose Google Colab resources, run or diagnose single and batched experiments, recover checkpoints, and summarize results across Colab and a GPUOps lab.
 ---
 
 # Colab experiments
@@ -18,6 +18,8 @@ Use `colabmgr` on the controller. Keep the same experiment ID across waits, moni
 ## Decide what to do
 
 - For `wait`, leave the monitor in charge. For `watch`, confirm the interruption with a fresh brief and reattach once with `colabmgr watch ID --json` in a long-lived process. If already watched, return to read-only waiting.
+- For an incident, use `colabmgr doctor ID --live --json` and `colabmgr events ID --json`. Add `--with-lab` for GPUOps. An unavailable account query cannot confirm loss. Each session shows the first visit to a stage and the last checkpoint transfer.
+- On `recover`, preview `colabmgr recover ID --json`. If the work is authorized and the decision still permits it, use `colabmgr recover ID --apply --json` once. This can reattach a missing monitor or restore an unexpectedly lost VM on the original account. Preserve deliberate stops. Inspect failed preflights before retrying. Follow the same ID and check `restored_step` or the trainer's restore log. `source_checkpoint_progress` is an observation during download and may differ from the saved step.
 - For `plan`, check the saved budget pause and follow the authorized handoff below. `colabmgr pause ID --json` requests a cooperative stop. Respect a requested pause and leave it paused until asked to resume.
 - For `inspect_allocation`, check `uncertain_accounts`, full `queue.requests` and account assignments even if training succeeded. An alias in `missing_request_ids` lacks evidence of ownership. Leave unrelated or unverified instances alone. For pending cleanup check `releasing_accounts` and let a live monitor retry.
 - For other `inspect_*` actions, inspect the full job, logs and saved artifacts. A stalled trainer can be saving. A zero exit can still have missing outputs. Preserve the checkpoint and report the actual obstacle. Avoid duplicate submissions.
@@ -29,9 +31,17 @@ Check `colabmgr status --json` for account errors, available balances, `reserved
 
 Put a JSON manifest beside the script. Set `id`, `script`, and optional `project`, `hardware` (default CPU), `args`, `inputs`, `outputs` and `checkpoint`. Validate with `colabmgr validate FILE --json`. Submit once with `colabmgr submit FILE --account ALIAS --json`. Local acceptance can still mean queued.
 
+When choosing resources, run `colabmgr route FILE --dry-run --accounts A B --json` on authorized aliases. Set `expected_minutes` for a budget estimate. Inspect `candidates`, rate samples, `uncertain_run_ids` and skipped models. An unknown rate cannot guarantee sufficient budget. The recommendation reserves nothing. For an acceptable GPU use the chosen alias and `--gpu MODEL`. A Mac controller can opt into `keep_awake` to prevent idle sleep while monitoring. Closing the lid or shutting down can still interrupt it.
+
 Honor the user's chat preference. Otherwise use the default `--no-notify` when an agent can follow the wait. Silent monitoring saves and releases without waking a chat by itself. When nobody can follow and a warning, pause, timeout or failure needs attention, Codex can use `--notify-alerts`. Use `--notify` for launch notices too. Outside Codex use the JSON commands. Avoid duplicate reminders.
 
 Read `notification_mode` in the brief. Change it in place with `colabmgr notifications ID off --json` or choose `alerts` or `all`. Changes apply across concurrent requests and resumed sessions. Verify that a queued notice still matches the current account and phase.
+
+## Batches and comparisons
+
+Check a group locally with `colabmgr batch submit BATCH FILE1 FILE2 --accounts A B --dry-run --json`. Each file must have a fresh ID. Remove `--dry-run` to submit within scope. Use one alias with `--wait 2h` to queue serially, or supply one alias per file. For per-job race, notifications or handoff, use individual `submit` commands with `--batch BATCH`. On partial failure read `failed_id`, `not_started` and `batch show BATCH --json` before acting. Do not repeat accepted work.
+
+Discover with `colabmgr batch list --json`. Use `colabmgr wait --batch BATCH --timeout 30m --json` and `colabmgr recap --batch BATCH --metric NAME --json`. Declare `project`, `purpose`, `variant`, numeric `seed` and a flat JSON `result_path` (up to 64 KiB). Pass the real seed in the training arguments. Check job, file and metric status separately. Only combine comparable measurements from distinct seeds. Verify the evaluation protocol before drawing conclusions.
 
 ## GPU queue
 
@@ -41,7 +51,7 @@ For the first available GPU across approved, funded accounts, submit one experim
 
 ## Checkpoints and GPUOps
 
-Follow the [trainer contract](https://github.com/OHHHHHHei/ColabManager/blob/main/docs/experiments.md). Publish complete checkpoints at `COLABMGR_CHECKPOINT`. Check `COLABMGR_STOP` after safe steps, save and exit 75 on request. Emit cumulative `GPUOPS_PROGRESS`. Allow enough time for silent stages and transfers. After `stall_minutes` (default 30) without progress, the controller requests a save. Use `null` for intentionally quiet trainers when appropriate. After `grace_minutes` (default 5) it can stop training and release. Three failed final sync attempts also trigger release. Unsynced files can be lost.
+Follow the [trainer contract](https://github.com/OHHHHHHei/ColabManager/blob/main/docs/experiments.md). Publish complete checkpoints at `COLABMGR_CHECKPOINT`. Check `COLABMGR_STOP` after safe steps, save and exit 75 on request. Emit cumulative `GPUOPS_PROGRESS`, starting a resumed session with phase `restore` after loading the checkpoint. Allow enough time for silent stages and transfers. After `stall_minutes` (default 30) without progress, the controller requests a save. Use `null` for intentionally quiet trainers when appropriate. After `grace_minutes` (default 5) it can stop training and release. Three failed final sync attempts also trigger release. Unsynced files can be lost.
 
 For authorized account handoff use `colabmgr submit FILE --account A --alternates B C --json`, a CU reserve, a save window and a trainer supporting checkpoint resume. Configure a prepared lab host only within scope. The controller downloads the checkpoint and releases the VM before reporting a budget pause.
 

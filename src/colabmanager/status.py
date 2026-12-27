@@ -6,8 +6,8 @@ from typing import Any
 
 from . import agent, gpuops
 from .accounts import aliases
-from .colab import Colab
-from .jobs import TERMINAL, Run, active_queue, reservations, runs
+from .colab import Colab, Usage
+from .jobs import TERMINAL, Experiment, Run, active_queue, reservations, runs
 from .local import problem, timestamp
 from .scheduler import CANCEL
 
@@ -99,10 +99,31 @@ def snapshot(alias: str) -> dict[str, Any]:
     return row
 
 
+def snapshots(selected: list[str]) -> list[dict[str, Any]]:
+    with ThreadPoolExecutor(max_workers=6) as workers:
+        return list(workers.map(snapshot, selected))
+
+
+def availability(
+    spec: Experiment, account: dict[str, Any], previous_rate: float | None = None
+) -> tuple[str, Usage | None]:
+    """Apply the same live checks to route previews and checkpoint recovery."""
+    errors = account["errors"]
+    if not account.get("usage"):
+        return errors.get("auth") or errors.get("usage", "usage_unknown"), None
+    usage = Usage.model_validate(account["usage"])
+    reason = spec.availability(usage, previous_rate)
+    if reason == "ready":
+        if account["instances"] is None:
+            reason = errors.get("instances", "instances_unknown")
+        elif account["instances"]:
+            reason = "busy"
+    return reason, usage
+
+
 def overview(args: Any) -> dict[str, Any]:
     selected = [args.account] if args.account else aliases()
-    with ThreadPoolExecutor(max_workers=6) as workers:
-        rows = list(workers.map(snapshot, selected))
+    rows = snapshots(selected)
     records = runs()
     entries = [entry for entry in active_queue(records) if entry.account in selected]
     active_ids = {entry.spec.id for entry in entries}

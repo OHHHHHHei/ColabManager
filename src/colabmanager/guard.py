@@ -7,7 +7,7 @@ from . import agent
 from .colab import Colab, Instance
 from .jobs import Run
 from .local import problem
-from .progress import progress
+from .progress import PREFIX, progress
 from .remote import STOP
 
 
@@ -17,6 +17,12 @@ def observe(run: Run, receipt: dict[str, Any]) -> None:
     tail = run.folder / "tail.log"
     sample = progress(log)
     if sample:
+        if run.first_progress is None:
+            # One poll can already contain several steps since the trainer started.
+            for line in log.splitlines():
+                if line.startswith(PREFIX) and (first := progress(line)):
+                    run.first_progress = first
+                    break
         previous = run.progress or {}
         prior = previous.get("current")
         advanced = (

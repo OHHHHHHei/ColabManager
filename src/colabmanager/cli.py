@@ -11,7 +11,21 @@ from importlib.metadata import version
 from pathlib import Path
 from typing import Any, get_args
 
-from . import accounts, agent, engine, gpuops, handoff, logs, observer, status
+from . import (
+    accounts,
+    agent,
+    batches,
+    diagnostics,
+    engine,
+    gpuops,
+    handoff,
+    logs,
+    observer,
+    recap,
+    recovery,
+    routing,
+    status,
+)
 from .jobs import Experiment, Phase, Run, reservations, runs
 from .local import Problem, problem
 from .remote import STOP
@@ -59,6 +73,7 @@ def submit(args: argparse.Namespace) -> Run:
         race=others,
         alternates=args.alternates,
         thread=agent.current_thread() if args.notification_mode != "off" else None,
+        batch_id=args.batch,
         gpu=args.gpu,
         wait=wait_seconds(args.wait),
     )
@@ -67,12 +82,18 @@ def submit(args: argparse.Namespace) -> Run:
 
 
 def recent_runs(args: argparse.Namespace) -> list[Run]:
+    if args.ids and args.batch:
+        raise Problem("invalid_selection", "Choose run IDs or one --batch.")
+    records = [Run.load(name) for name in dict.fromkeys(args.ids)] if args.ids else runs()
+    if args.batch and not any(r.spec.batch_id == args.batch for r in records):
+        raise Problem("unknown_batch", "No runs found for this batch.")
     since = wait_seconds(args.since)
     cutoff = time.time() - since if since is not None else 0
-    records = [
+    selected = [
         run
-        for run in runs()
+        for run in records
         if (not args.project or run.spec.project == args.project)
+        and (not args.batch or run.spec.batch_id == args.batch)
         and (not args.status or run.phase == args.status)
         and datetime.fromisoformat(run.updated_at).timestamp() >= cutoff
         and (
@@ -82,7 +103,23 @@ def recent_runs(args: argparse.Namespace) -> list[Run]:
             or any(s.account == args.account for s in run.previous)
         )
     ]
-    return sorted(records, key=lambda r: r.created_at, reverse=True)
+    return selected if args.ids else sorted(selected, key=lambda r: r.created_at, reverse=True)
+
+
+def batch_command(args: argparse.Namespace) -> dict[str, Any]:
+    if args.action == "submit":
+        return batches.submit(
+            args.batch,
+            args.manifests,
+            args.accounts,
+            wait=wait_seconds(args.wait),
+            dry_run=args.dry_run,
+        )
+    records = recent_runs(args)
+    if args.action == "list":
+        return {"ok": True, "batches": batches.summaries(records)}
+    rows = observer.snapshots(records, with_lab=args.with_lab)
+    return {"ok": True, "batch_id": args.batch, "jobs": rows}
 
 
 def read_logs(run: Run, args: argparse.Namespace) -> dict[str, object]:
@@ -130,13 +167,28 @@ def job_result(run: Run, args: argparse.Namespace) -> dict[str, Any]:
 
 
 def run_command(args: argparse.Namespace) -> dict[str, object]:
-    if args.command == "validate":
+    if args.command in {"validate", "route"}:
         spec = Experiment.read(args.manifest, args.gpu, wait_seconds(args.wait))
+        if args.command == "route":
+            return routing.route(spec, args.accounts, with_lab=args.with_lab)
         return {"ok": True, "experiment": spec.model_dump(), "wait_seconds": spec.wait_limit}
     if args.command == "queue":
         return status.queue(args.account)
     if args.command == "wait":
-        return observer.wait(args.ids, until=args.until, timeout=wait_seconds(args.timeout))
+        if not args.ids and not args.batch:
+            raise Problem("invalid_selection", "Supply run IDs or --batch ID.")
+        ids = [r.spec.id for r in recent_runs(args)] if args.batch else args.ids
+        return observer.wait(ids, until=args.until, timeout=wait_seconds(args.timeout))
+    if args.command == "recap":
+        return recap.recap(recent_runs(args), metric=args.metric)
+    if args.command == "doctor":
+        return diagnostics.doctor(
+            recent_runs(args),
+            live=args.live,
+            with_lab=args.with_lab,
+            account=args.account,
+            scoped=bool(args.batch or args.ids or args.project or args.account or args.status),
+        )
     if args.command == "inbox":
         return {"ok": True, "jobs": observer.inbox(recent_runs(args), with_lab=args.with_lab)}
     if args.command == "notifications":
@@ -154,6 +206,9 @@ def run_command(args: argparse.Namespace) -> dict[str, object]:
                 {
                     "id": r.spec.id,
                     "project": r.spec.project,
+                    "batch_id": r.spec.batch_id,
+                    "variant": r.spec.variant,
+                    "seed": r.spec.seed,
                     "updated_at": r.updated_at,
                     "account": r.account,
                     "phase": r.phase,
@@ -181,9 +236,17 @@ def run_command(args: argparse.Namespace) -> dict[str, object]:
             "checkpoint": str(run.artifacts / str(run.spec.checkpoint)),
             **options.model_dump(),
         }
-    if args.command in {"submit", "resume"}:
+    if args.command in {"submit", "resume", "recover"}:
         if args.command == "submit":
             run = submit(args)
+        elif args.command == "recover":
+            run = Run.load(args.id)
+            diagnosis = diagnostics.diagnosis(run, observer.brief(run))
+            if not args.apply:
+                return {"ok": True, "dry_run": True, **diagnosis}
+            if diagnosis["next_action"] != "watch":
+                with engine.locked_run(args.id) as current:
+                    run = recovery.prepare(current)
         else:
             with engine.locked_run(args.id) as paused:
                 run = handoff.prepare(paused, args.account)
@@ -205,6 +268,8 @@ def run_command(args: argparse.Namespace) -> dict[str, object]:
         run = engine.watch(args.id)
     else:
         run = Run.load(args.id)
+    if args.command == "events":
+        return {"ok": True, "id": args.id, "events": diagnostics.events(run)}
     if args.command == "pause":
         if run.phase not in {"running", "saving"} or not run.spec.checkpoint:
             raise Problem("not_pausable", "Pause requires a running checkpoint-capable trainer.")
@@ -215,10 +280,46 @@ def run_command(args: argparse.Namespace) -> dict[str, object]:
     return job_result(run, args)
 
 
+def filters(cmd: argparse.ArgumentParser) -> None:
+    cmd.add_argument("--account")
+    cmd.add_argument("--project")
+    cmd.add_argument("--batch")
+    cmd.add_argument("--status", choices=get_args(Phase), metavar="PHASE")
+    cmd.add_argument("--since", help="Updated within this duration, e.g. 12h or 7d")
+
+
+def batch_parser(cmd: argparse.ArgumentParser) -> None:
+    cmd.set_defaults(
+        handler=batch_command,
+        ids=[],
+        account=None,
+        since=None,
+        status=None,
+        project=None,
+        batch=None,
+    )
+    actions = cmd.add_subparsers(required=True, dest="action")
+    for name in ("list", "show", "submit"):
+        action = actions.add_parser(name)
+        action.add_argument("--json", action="store_true")
+        if name == "list":
+            action.add_argument("--project")
+            continue
+        action.add_argument("batch", metavar="BATCH_ID")
+        if name == "show":
+            action.add_argument("--with-lab", action="store_true")
+        else:
+            action.add_argument("manifests", type=Path, nargs="+", metavar="FILE")
+            action.add_argument("--accounts", required=True, nargs="+", metavar="ALIAS")
+            action.add_argument("--wait", help="Queue limit per job")
+            action.add_argument("--dry-run", action="store_true", help="Only validate locally")
+
+
 def parser() -> argparse.ArgumentParser:
     cli = argparse.ArgumentParser(prog="colabmgr", description=__doc__)
     cli.add_argument("--version", action="version", version=version("colabmanager"))
     commands = cli.add_subparsers(required=True, dest="command")
+    batch_parser(commands.add_parser("batch", help="Submit or inspect a group of experiments"))
     overview = commands.add_parser("status", help="Inspect accounts without allocating a runtime")
     overview.add_argument("--account")
     overview.add_argument("--with-lab", action="store_true")
@@ -237,6 +338,7 @@ def parser() -> argparse.ArgumentParser:
         action.add_argument("--json", action="store_true")
     for name, help_text in {
         "validate": "Check an experiment manifest offline",
+        "route": "Compare authorized accounts and estimate run time without allocating",
         "submit": "Start a new dedicated Colab experiment",
         "queue": "List local Colab jobs in per-account order, including the active owner",
         "notifications": "Read or change chat notifications without restarting a job",
@@ -244,6 +346,10 @@ def parser() -> argparse.ArgumentParser:
         "watch": "Resume monitoring an existing run in the foreground",
         "wait": "Observe one or more jobs without taking over their monitors",
         "inbox": "List runs needing agent or user action",
+        "doctor": "Diagnose runs and optionally check live resources",
+        "recover": "Inspect recovery options or explicitly reattach or restore a checkpoint",
+        "recap": "Summarize outcomes and a declared numeric metric",
+        "events": "Read session milestones and checkpoint observations",
         "job": "Read the current run record and GPUOps handoff",
         "history": "List local runs, newest first",
         "logs": "Read bounded output for the current execution",
@@ -253,22 +359,34 @@ def parser() -> argparse.ArgumentParser:
     }.items():
         cmd = commands.add_parser(name, help=help_text)
         cmd.add_argument("--json", action="store_true")
-        if name in {"validate", "submit"}:
+        if name in {"validate", "submit", "route"}:
             cmd.add_argument("manifest", type=Path)
             cmd.add_argument("--gpu", help="Exact GPU or ordered choices, e.g. G4,A100")
             cmd.add_argument(
                 "--wait", help="Queue duration, e.g. 30m, 6h (GPU default), 0 to disable"
             )
-        elif name in {"history", "inbox", "queue"}:
+            if name == "route":
+                cmd.add_argument("--accounts", nargs="+", metavar="ALIAS")
+                cmd.add_argument("--dry-run", action="store_true", help="Always read-only")
+                cmd.add_argument("--with-lab", action="store_true")
+        elif name == "queue":
             cmd.add_argument("--account")
-            if name != "queue":
-                cmd.add_argument("--project")
-                cmd.add_argument("--status", choices=get_args(Phase), metavar="PHASE")
-                cmd.add_argument("--since", help="Updated within this duration, e.g. 12h or 7d")
-            if name == "inbox":
+        elif name in {"history", "inbox", "doctor", "recap"}:
+            filters(cmd)
+            if name in {"doctor", "recap"}:
+                cmd.add_argument("ids", nargs="*", metavar="ID")
+            else:
+                cmd.set_defaults(ids=[])
+            if name in {"inbox", "doctor"}:
                 cmd.add_argument("--with-lab", action="store_true", help="Also query GPUOps")
+            if name == "doctor":
+                cmd.add_argument("--live", action="store_true", help="Check Colab assignments")
+            if name == "recap":
+                cmd.add_argument("--metric", help="Read one numeric key from declared results")
         elif name == "wait":
-            cmd.add_argument("ids", nargs="+", metavar="ID")
+            cmd.add_argument("ids", nargs="*", metavar="ID")
+            cmd.add_argument("--batch")
+            cmd.set_defaults(project=None, status=None, since=None, account=None)
             cmd.add_argument("--until", choices=("action", "terminal"), default="action")
             cmd.add_argument("--timeout", help="Observer deadline, e.g. 30m. 0 reads locally once")
         else:
@@ -276,6 +394,7 @@ def parser() -> argparse.ArgumentParser:
         if name == "job":
             cmd.add_argument("--brief", action="store_true", help="Omit full run and queue details")
         if name == "submit":
+            cmd.add_argument("--batch", help="Group this experiment with other runs")
             accounts_group = cmd.add_mutually_exclusive_group(required=True)
             accounts_group.add_argument("--account")
             accounts_group.add_argument(
@@ -321,7 +440,9 @@ def parser() -> argparse.ArgumentParser:
             target = cmd.add_mutually_exclusive_group(required=True)
             target.add_argument("--account", help="A ready alias reported by plan")
             target.add_argument("--lab", action="store_true", help="Use the planned GPUOps host")
-        if name in {"submit", "resume"}:
+        if name == "recover":
+            cmd.add_argument("--apply", action="store_true", help="Act on the recovery decision")
+        if name in {"submit", "resume", "recover"}:
             cmd.add_argument("--foreground", action="store_true")
         if name == "logs":
             cmd.add_argument("--colab", action="store_true", help="Read the original Colab log")
