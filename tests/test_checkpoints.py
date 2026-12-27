@@ -178,3 +178,37 @@ def test_bad_settings_and_missing_mount_are_rejected_before_submission(tmp_path:
     with pytest.raises(Problem, match="Mount"):
         Run.prepare(manifest, "alpha")
     assert not (tmp_path / "absent").exists()
+
+
+def test_intermediate_transfer_cannot_use_the_final_save_window(
+    run: Run, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run.spec.save_minutes = 1
+    run.usage = Usage(currentBalance=6, consumptionRateHourly=60, assignmentsCount=1)
+    vm = Mock()
+    vm.download.side_effect = lambda name, path: path.write_bytes(b"x" * 120)
+    monkeypatch.setattr(checkpoints, "time", Mock(monotonic=Mock(side_effect=[0, 120, 180, 300])))
+    engine.collect(run, vm, receipt(1, 1))
+    # 180s of budget remain after the first transfer, with 125s needed to save.
+    run.usage.balance_cu = 4
+    engine.collect(run, vm, {**receipt(2, 2), "checkpoint_bytes": 120})
+    assert run.save_in_minutes == pytest.approx(55 / 60)
+    assert vm.download.call_count == 1 and run.checkpoint_version == 1
+    engine.collect(run, vm, receipt(3, 3, code=75))
+    assert vm.download.call_count == 2 and run.checkpoint_version == 3
+
+
+def test_missing_output_cannot_remove_checkpoint_named_like_a_partial_download(run: Run) -> None:
+    run.spec.checkpoint, run.spec.outputs = "state.part", ["state"]
+    vm = Instance.__new__(Instance)
+    vm._files = Mock()
+
+    def download(name: str, destination: str) -> None:
+        if name == "content/state":
+            raise FileNotFoundError
+        Path(destination).write_bytes(b"saved")
+
+    vm._files.download.side_effect = download
+    engine.collect(run, vm, receipt(2, 2, code=75))
+    assert run.checkpoint_ready
+    assert (run.artifacts / "state.part").read_bytes() == b"saved"

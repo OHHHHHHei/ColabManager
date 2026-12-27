@@ -21,6 +21,8 @@ Start with [cpu.json](../examples/cpu.json) and [counter.py](../examples/counter
 | `inputs` | Extra files to copy beside the script. List only files needed for this experiment. |
 | `outputs` | Files to download before releasing a successfully completed runtime. |
 | `checkpoint` | Optional single checkpoint file, copied periodically and after completion. |
+| `checkpoint_interval_seconds`, `checkpoint_interval_steps` | Optional positive integers. The first threshold reached permits a new intermediate download. See [sync policy](checkpoints.md). |
+| `checkpoint_dir` | Existing absolute directory on the controller. Checkpoints go in a new subdirectory for this run ID. |
 | `resume_flag` | Option added before the checkpoint name on a resumed Colab session. Defaults to `--resume`. Set to `null` for a trainer that reads `COLABMGR_CHECKPOINT` on startup. |
 | `reserve_cu` | Account balance to retain. Defaults to 0. The controller checks this before allocation. |
 | `save_minutes` | Time to allow for saving and transfer. Defaults to 15 minutes. |
@@ -40,7 +42,7 @@ colabmgr route train.json --dry-run --accounts first second --gpu A100,T4 --with
 
 `route` is always read-only. Omit `--accounts` to inspect all registered aliases. Explicitly choose the authorized set for the experiment. The local queue, live assignments, GPU eligibility, CU reserve and expected save window affect the recommendation. An unverified request in `uncertain_run_ids` calls for inspection. It does not prove a VM is currently active. With a configured lab, `--with-lab` checks the named GPUOps worker.
 
-For each model, the estimate uses the median positive hourly rate from recorded sessions with a single assignment. `samples`, `uncertainty` and the observed range describe this evidence. The actual consumption rate applies to a whole account. A projected cost in `expected_cu` is not a bill. With no sample the rate stays unknown. `expected_minutes` helps prefer a model that can cover the expected duration before the save threshold or timer. Ties follow the requested model order, then higher balance, then account order.
+For each model, the estimate uses the median positive hourly rate from recorded sessions with a single assignment. `samples`, `uncertainty` and the observed range describe this evidence. The actual consumption rate applies to a whole account. A projected cost in `expected_cu` is not a bill. With no sample the rate stays unknown. `expected_minutes` helps prefer a model that can cover the expected duration before the save threshold or timer. Ties follow model order, then higher balance, then account order. Optionally set `--optimize time` or `--optimize cost` to rank permitted GPUs using [comparable historical runs](efficiency.md).
 
 Read `candidates` even on a successful query. If an allowed fallback fits better, `skipped_targets` explains why. Pass `recommended_hardware` explicitly as `--gpu MODEL` for a strict GPU submission. Use a CPU manifest without `--gpu` for CPU. A recommendation reserves nothing. The monitor checks actual account availability when the job reaches the front of its queue.
 
@@ -116,7 +118,7 @@ Report progress through stdout using the [GPUOps convention](https://github.com/
 
 ## Budget decisions
 
-For a positive account burn rate, the monitor estimates minutes to the reserve by dividing the spendable CU by CU per hour and multiplying by 60. When that falls to `save_minutes`, it uploads a stop request. A reserve already reached also triggers a request. Unknown consumption or a zero rate yields no depletion estimate.
+For a positive account burn rate, the monitor estimates minutes to the reserve by dividing the spendable CU by CU per hour and multiplying by 60. When that falls to `effective_save_minutes`, it uploads a stop request. This window starts at `save_minutes` and grows when a measured transfer plus one poll would take longer. A reserve already reached also triggers a request. Unknown consumption or a zero rate yields no depletion estimate.
 
 The remote supervisor can issue the same request at `max_minutes`. Allow for the polling interval, delays in usage reporting and the duration of a training step. Simultaneous account activity changes the aggregate rate.
 
@@ -145,7 +147,7 @@ colabmgr wait run-a run-b --until action --timeout 30m --json
 colabmgr history --project speech --status paused --json
 ```
 
-`inbox` returns rows owned by an agent or user. It recomputes the list on each read, so historical failures can appear again. Manual pauses stay out of the inbox. Use `inbox --with-lab` to include GPUOps checks. Both `history` and `inbox` accept filters for `--account` (including previous sessions and race participants), `--project`, `--status` (the saved local phase) and `--since` (time since the local update, in seconds or with s, m, h, d suffixes). These filters apply before any lab lookup.
+`inbox` returns rows owned by an agent or user. Use [event receipts](actions.md) to acknowledge work once and record a conclusion. Completed incidents stay hidden unless you pass `--include-completed`. Manual pauses stay out of the inbox unless explicitly escalated. Use `inbox --with-lab` to include GPUOps checks. Both `history` and `inbox` accept filters for `--account` (including previous sessions and race participants), `--project`, `--status` (the saved local phase) and `--since` (time since the local update, in seconds or with s, m, h, d suffixes). These filters apply before any lab lookup.
 
 `job --brief` returns a single row. The full `job` adds the run, queue and artifact location. `job.ok` describes the query. Read `status` for the trainer outcome and `cleanup` for the Colab resources. Cleanup can be `none`, `active`, `pending`, `released` or `unknown`. A winner can succeed with an unresolved request elsewhere. `checkpoint_ready` means the recorded checkpoint was downloaded and the local file exists.
 
@@ -159,9 +161,10 @@ colabmgr history --project speech --status paused --json
 | `inspect_queue`, `inspect_checkpoint`, `inspect_failure` | Inspect the reason, full job and available files before deciding how to proceed. |
 | `inspect_lab` | Check GPUOps connectivity and the original lab ID. A previous observation may be stale. |
 | `reauth`, `unlock_keyring` | Ask the user to sign in for `reauth_accounts` or unlock the local keyring. |
+| `review` | Read the pending decision in `summary` and ask the user. |
 | `none` | No intervention is due. Respect a requested pause. |
 
-`wait` returns `jobs` in first-input order plus `all_terminal` and `pending_run_ids`. By default, `--until action` returns when an agent or user needs to act, or after the whole group finishes. Use `--until terminal` when other agents are handling interventions. A released pause ends the current session. A pending release keeps the job open. Unknown allocations require inspection even when the trainer has finished.
+`wait` returns `jobs` in first-input order plus `all_terminal` and `pending_run_ids`. By default, `--until action` returns for an open action, a pending user decision or a settled group. Acknowledged and completed events still contribute to the overall outcome. Use `--until terminal` when other agents are handling interventions. A released pause ends the current session. A pending release keeps the job open. Unknown allocations require inspection even when the trainer has finished.
 
 | Exit | Meaning |
 |---|---|
@@ -206,18 +209,18 @@ Choose one mode per experiment. With no flag or `--no-notify`, the monitor stays
 
 `colabmgr notifications ID --json` reads the current mode. Append the mode after the ID to change it, for example `colabmgr notifications ID alerts --json`. Changes apply to future delivery attempts, including active parallel requests, reattached monitors and checkpoint resumes. Changing the setting does not send a test message or retract messages already queued. A previously bound job keeps its original destination. Enabling delivery for the first time requires a Codex thread and the `codex` CLI. The thread ID stays out of job JSON and remote inputs.
 
-The top-level `notification_mode` in `submit`, `resume` and `job` reports the current choice. `history` and `status` show it per job. Silencing chat does not schedule a separate agent. Arrange follow-up for paused jobs that need a handoff decision.
+The top-level `notification_mode` in `submit`, `resume` and `job` reports the current choice. `history` and `status` show it per job. Silencing chat does not schedule a separate agent. Use [follow-up ownership](followup.md) to share context across sessions or delegate a wake-up to GPUOps.
 
 ## Agent handoff
 
 Pass the project's other authorized account aliases with `submit --account alpha --alternates beta gamma`. A checkpoint is required. To receive pause messages, use `--notify-alerts` in a Codex session with `CODEX_THREAD_ID` and the `codex` CLI on the controller. Other agents can call the JSON commands directly.
 
 1. At the local budget threshold, the monitor requests a cooperative save. The trainer must exit with code 75. The monitor retrieves the checkpoint and confirms release of the source runtime before reporting `paused`. This also works when the agent is busy. For a deliberate pause, use `colabmgr pause ID --json`.
-2. Read `colabmgr job ID --json` and check the account and phase. Ignore stale notices. `colabmgr plan ID --json` queries the unused aliases without allocating. A candidate needs more than `minimum_balance_cu = reserve_cu + previous_cu_per_hour × save_minutes / 60`, no active assignment and eligibility for the requested hardware. The previous account's aggregate burn rate is an estimate. The largest ready balance wins, with command-line order breaking ties.
+2. Read `colabmgr job ID --json` and check the account and phase. Ignore stale notices. `colabmgr plan ID --json` queries unused aliases without allocating. After a requested pause it also checks the original account, which can continue with `resume ID --same-account` even without alternates. A candidate needs more than `minimum_balance_cu = reserve_cu + previous_cu_per_hour × effective_save_minutes / 60`, no active assignment and eligibility for the requested hardware. The previous account's aggregate burn rate is an estimate. The largest ready balance wins, with command-line order breaking ties.
 3. Choose a ready alias with `colabmgr resume ID --account beta --json`. The controller rechecks eligibility, starts a new runtime and uploads the original script, declared inputs and saved checkpoint. The same monitor code supervises the new session. Check `logs` for the trainer's restored step. The [PyTorch example](../examples/linear.py) loads model and Adam state. The experiment ID stays fixed. Earlier sessions appear in `run.previous`, with each log tail stored beside the run record as `session-ALIAS.log`.
-4. When all prior sessions paused for budget and all remaining candidates are below the project threshold, the plan offers `lab_host` if configured. Use `colabmgr resume ID --lab --foreground --json` to wait for GPUOps acceptance. A busy, inaccessible or ineligible account does not count as a low balance. With no suitable destination, keep the checkpoint and resolve the reported reason.
+4. When previous account changes were due to budget and all remaining candidates are below the project threshold, the plan offers `lab_host` if configured. Use `colabmgr resume ID --lab --foreground --json` to wait for GPUOps acceptance. A busy, inaccessible or ineligible account does not count as a low balance. With no suitable destination, keep the checkpoint and resolve the reported reason.
 
-Each account is used at most once per experiment. If the source reaches zero during a budget pause and the VM has been released or confirmed lost, a locally saved checkpoint can go directly to the configured lab. This path makes no Colab requests. No other alias is offered. Runtime loss, a trainer timer, depleted credit and Google service restrictions do not authorize retries through another alias. Follow [Colab's resource rules](https://research.google.com/colaboratory/faq.html).
+Cross-account handoff skips previously used aliases. A manual pause or recovery can resume on the same account. If the source reaches zero during a budget pause and the VM has been released or confirmed lost, a locally saved checkpoint can go directly to the configured lab. This path makes no Colab requests. No other alias is offered. Runtime loss, a trainer timer, depleted credit and Google service restrictions do not authorize retries through another alias. Follow [Colab's resource rules](https://research.google.com/colaboratory/faq.html).
 
 The monitor uses the same `codex queue` transport as GPUOps. The private thread ID stays on the controller. A `queued` notification means the CLI accepted the message. Desktop processes it when the original conversation is loaded and idle. If delivery fails, `job` and `history` retain the pause and delivery state. For `failed`, run `watch ID` to retry delivery. For `unknown` or `pending`, inspect the original chat first. The checkpoint remains available without chat delivery.
 
@@ -252,6 +255,6 @@ Each run has one detached local monitor. With `submit --foreground`, the submitt
 
 ## Local data
 
-The controller stores account identifiers, manifests, script copies, bounded logs, progress and artifacts in `~/.local/share/colabmanager`. Set `COLABMANAGER_HOME` to an absolute path to relocate it. Credential entries remain in the OS keyring under service `ColabManager`, keyed by alias. Keep secrets out of arguments, output and input bundles. A local login belongs to the controller user.
+The controller stores account identifiers, manifests, script copies, bounded logs, progress, event receipts, follow-up notes and default artifacts in `~/.local/share/colabmanager`. Set `COLABMANAGER_HOME` to an absolute path to relocate it. Credential entries remain in the OS keyring under service `ColabManager`, keyed by alias. Keep secrets out of arguments, output and input bundles. A local login belongs to the controller user.
 
 The Colab adapter pins the upstream CLI for programmatic access. It preserves optional GPU eligibility fields from the same response used by [the CLI's usage command](https://github.com/googlecolab/google-colab-cli/blob/v0.8.1/src/colab_cli/client.py). If the backend omits those fields, `status` reports unavailable eligibility while keeping the balance and other observations.

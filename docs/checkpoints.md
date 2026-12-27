@@ -23,7 +23,7 @@ Both intervals are optional positive integers. Omit both to download every new v
 
 - The first new version in each session is downloaded immediately. A restored input only counts after the trainer writes a fresh version.
 - Time is measured from the last successful download. Steps use the cumulative `current` from `GPUOPS_PROGRESS` at that download. A new phase or a reset counter starts a new baseline with a download. Without comparable samples the time interval applies, or every new version if no timer was configured.
-- A save request takes priority over another intermediate transfer when the budget window opens. New versions during saving and on any trainer exit bypass the intervals. An already downloaded version is reused. A failed transfer leaves the previous complete file and measurements in place. Final transfers follow the [existing bounded retry and release policy](experiments.md).
+- Once a checkpoint is available locally, the controller skips an intermediate transfer if it would run into the save window. New versions during saving and on any trainer exit bypass the intervals. An already downloaded version is reused. A failed transfer leaves the previous complete file and measurements in place. Final transfers follow the [existing bounded retry and release policy](experiments.md).
 
 Write a complete resumable state to a temporary file beside `COLABMGR_CHECKPOINT`, then replace the target atomically. Follow the [trainer contract](experiments.md) for cooperative stops, exit code 75 and restore flags. A longer interval can increase work lost on unexpected disconnection.
 

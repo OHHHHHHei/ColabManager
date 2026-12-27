@@ -335,15 +335,23 @@ class Run(BaseModel):
         return self.checkpoint_version is not None and path is not None and path.is_file()
 
     @property
-    def budget_spec(self) -> Experiment:
-        """Reserve a transfer and one poll without lowering the trainer's save window."""
+    def estimated_transfer_seconds(self) -> float | None:
+        """Use the latest observed file size and the last completed transfer."""
         sync = self.checkpoint_sync
         if not sync and self.previous:
             sync = self.previous[-1].checkpoint_sync
         if not sync or not sync.bytes_per_second:
-            return self.spec
+            return None
         size = self.observed_checkpoint_bytes or sync.bytes
-        minutes = (size / sync.bytes_per_second + self.spec.poll_seconds) / 60
+        return size / sync.bytes_per_second
+
+    @property
+    def budget_spec(self) -> Experiment:
+        """Reserve a transfer and one poll without lowering the trainer's save window."""
+        transfer = self.estimated_transfer_seconds
+        if transfer is None:
+            return self.spec
+        minutes = (transfer + self.spec.poll_seconds) / 60
         if minutes <= self.spec.save_minutes:
             return self.spec
         return self.spec.model_copy(update={"save_minutes": minutes})

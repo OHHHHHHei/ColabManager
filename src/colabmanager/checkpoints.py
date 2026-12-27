@@ -12,8 +12,10 @@ def due(run: Run) -> bool:
     """Apply cadence only to intermediate saves after the first successful download."""
     if run.exit_code is not None or run.phase == "saving" or not run.checkpoint_at:
         return True
-    if run.save_in_minutes == 0:
-        # Let the controller request a final save before spending time on another transfer.
+    if run.save_in_minutes is not None and run.save_in_minutes * 60 <= (
+        run.estimated_transfer_seconds or 0
+    ):
+        # An intermediate transfer would delay the stop request past the save window.
         return False
     seconds = run.spec.checkpoint_interval_seconds
     steps = run.spec.checkpoint_interval_steps
