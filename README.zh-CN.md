@@ -94,6 +94,8 @@ Colab 日志可把上次的 `next_offset` 传给 `--offset`，切换账号后从
 
 [跨会话交接](docs/followup.md)支持 Codex、Claude Code 和 Antigravity。用 `followup register` 登记任务，`followup show` 读取上下文，`followup transfer` 转交。默认静默，实验室阶段可选 GPUOps 唤醒。
 
+用 [`cost` 和 `benchmark`](docs/efficiency.md) 比较不同会话的训练时间、每千步耗时与预估 CU。`route --optimize time` 或 `--optimize cost` 只在允许的 GPU 型号都有可比数据时调整顺序。
+
 ## 让 Agent 按任务选择通知
 
 宿主支持后台命令结束后唤回 Agent 时，优先用静默模式配合 `wait`。监控器照常排队、保存断点和释放实例。静默模式本身不会唤醒 Agent，预算暂停后的跨账号续训仍需要 Agent 接手。
