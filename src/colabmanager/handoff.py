@@ -6,7 +6,7 @@ from contextlib import closing
 from pydantic import BaseModel
 
 from .colab import Colab, Usage
-from .jobs import Experiment, Run, SessionSummary, reservations, reserve_account, runs
+from .jobs import TERMINAL, Experiment, Run, SessionSummary, reservations, reserve_account, runs
 from .local import Problem, problem
 from .remote import STOP
 
@@ -48,8 +48,18 @@ def check_source(run: Run) -> Usage:
         and run.pause_reason == "budget"
         and depleted
     )
-    if not run.released or not run.alternates or (run.phase != "paused" and not lost_on_budget):
-        raise Problem("not_ready", "Expected a released pause with configured alternates.")
+    manual = run.phase == "paused" and run.pause_reason == "requested"
+    if (
+        not run.released
+        or (run.phase != "paused" and not lost_on_budget)
+        or not (manual or run.alternates)
+    ):
+        raise Problem("not_ready", "Expected a released pause with an authorized destination.")
+    if run.race_accounts and any(
+        entry.phase == "allocation_unknown" or entry.phase not in TERMINAL
+        for entry in run.queue_entries()
+    ):
+        raise Problem("cleanup_incomplete", "Inspect pending allocations before resuming.")
     if not run.checkpoint_ready:
         raise Problem("checkpoint_missing", "No downloaded checkpoint to resume.")
     if not run.usage or run.pause_reason not in {"budget", "requested"}:
@@ -70,9 +80,10 @@ def plan(run: Run) -> Plan:
     if source.balance_cu <= 0 and run.spec.lab:
         return Plan(candidates=[], minimum_balance_cu=minimum, lab_host=run.spec.lab.host)
 
-    used = {session.account for session in run.previous}
-    used.add(run.account)
-    remaining = [name for name in run.alternates if name not in used]
+    itinerary = [session.account for session in run.previous] + [run.account]
+    remaining = [name for name in run.alternates if name not in itinerary]
+    if run.pause_reason == "requested":
+        remaining.insert(0, run.account)
     owners = reservations(runs())
 
     def candidate(alias: str) -> Candidate:
@@ -90,8 +101,11 @@ def plan(run: Run) -> Plan:
     elif (
         run.spec.lab
         and run.pause_reason == "budget"
-        # A recovery stays on the same account until that account reaches its budget.
-        and all(session.reason in {"budget", "instance_lost"} for session in run.previous)
+        # A pause on the same account does not consume a budget destination.
+        and all(
+            session.reason == "budget" or session.account == following
+            for session, following in zip(run.previous, itinerary[1:], strict=True)
+        )
         and all(row.reason == "low_budget" for row in rows)
     ):
         result.lab_host = run.spec.lab.host

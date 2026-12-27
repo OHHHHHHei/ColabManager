@@ -132,5 +132,9 @@ def doctor(
             _live_recovery(run, job, snapshots[run.account])
         jobs.append(job)
     result["jobs"] = jobs
-    result["attention"] = [job["id"] for job in jobs if job["actor"] in {"user", "agent"}]
+    result["attention"] = [
+        job["id"]
+        for job in jobs
+        if job["actor"] in {"user", "agent"} and job.get("event_state") != "completed"
+    ]
     return result

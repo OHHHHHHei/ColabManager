@@ -5,7 +5,7 @@ import time
 from datetime import datetime
 from typing import Any
 
-from . import agent, gpuops, recovery
+from . import actions, agent, gpuops, recovery
 from .jobs import TERMINAL, WAITING, Run
 
 LAB_TERMINAL = {"succeeded", "failed", "cancelled"}
@@ -123,6 +123,7 @@ def brief(run: Run, lab: dict[str, Any] | None = None) -> dict[str, Any]:
     row["terminal"] = terminal and not draining
     row["next_action"], row["actor"], row["reason"] = _decision(run, row)
     row["needs_user"] = row["actor"] == "user"
+    actions.annotate(run, row)
     return row
 
 
@@ -135,9 +136,16 @@ def snapshots(records: list[Run], *, with_lab: bool) -> list[dict[str, Any]]:
     return [brief(r, remote.get(r.spec.id)) for r in records]
 
 
-def inbox(records: list[Run], *, with_lab: bool) -> list[dict[str, Any]]:
+def inbox(
+    records: list[Run], *, with_lab: bool, include_completed: bool = False
+) -> list[dict[str, Any]]:
     rows = snapshots(records, with_lab=with_lab)
-    return [row for row in rows if row["actor"] in {"agent", "user"}]
+    return [
+        row
+        for row in rows
+        if row["actor"] in {"agent", "user"}
+        and (include_completed or row["event_state"] != "completed")
+    ]
 
 
 def wait(ids: list[str], *, until: str, timeout: int | None) -> dict[str, Any]:
@@ -150,7 +158,10 @@ def wait(ids: list[str], *, until: str, timeout: int | None) -> dict[str, Any]:
         records = [Run.load(name) for name in names]
         rows = [brief(r, snapshots.get(r.spec.id)) for r in records]
         pending = [row["id"] for row in rows if not row["terminal"]]
-        action = any(row["actor"] in {"agent", "user"} for row in rows)
+        action = any(
+            row["actor"] in {"agent", "user"} and row["event_state"] in {"open", "needs_user"}
+            for row in rows
+        )
         remaining = deadline - time.monotonic()
         if any(row.get("observation_error") for row in rows):
             error = "observation_error"
